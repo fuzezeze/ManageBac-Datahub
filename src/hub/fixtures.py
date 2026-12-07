@@ -1,9 +1,16 @@
 """Recorded-shape responses for local development. These are not a school extract."""
 
 from datetime import date
+from functools import lru_cache
+
+from hub.timeutil import utcnow
 
 
-DEMO_ATTENDANCE_DATE = "2026-11-10"
+@lru_cache
+def demo_attendance_date() -> date:
+    from hub.config import get_settings
+
+    return utcnow().astimezone(get_settings().zone()).date()
 
 
 def _meta(count: int, page: int = 1) -> dict:
@@ -181,7 +188,7 @@ def resolve_fixture(path: str, params: dict) -> dict:
         return {"student_ids": [1, 3], "student_levels": {"1": "SL", "3": "HL"}}
     if "/attendance/date/" in path and "/classes/" in path:
         day = path.rsplit("/", 1)[-1]
-        if day != DEMO_ATTENDANCE_DATE:
+        if day != demo_attendance_date().isoformat():
             return {"students": []}
         if path.split("/classes/")[1].startswith("801/"):
             return {
@@ -248,7 +255,7 @@ def resolve_fixture(path: str, params: dict) -> dict:
         return {"behavior_notes": notes if page == 1 else [], "meta": _meta(len(notes), page)}
     if "/homeroom/attendance/date/" in path:
         day = path.rsplit("/", 1)[-1]
-        if day != DEMO_ATTENDANCE_DATE:
+        if day != demo_attendance_date().isoformat():
             return {"students": []}
         return {
             "students": [
@@ -259,6 +266,3 @@ def resolve_fixture(path: str, params: dict) -> dict:
         }
     raise KeyError(path)
 
-
-def demo_attendance_date() -> date:
-    return date.fromisoformat(DEMO_ATTENDANCE_DATE)
