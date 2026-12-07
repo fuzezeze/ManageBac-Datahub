@@ -45,11 +45,15 @@ These are configuration, not guessed production facts:
 - API prefix, default `/v2p3`
 - Attendance history start, status-code list, and which of homeroom or class attendance is enabled
 - Admin OIDC issuer. Local password is the stand-in until that exists
-- RDS account, region, and the CA bundle in `DATABASE_SSL_CA`
+- The CA bundle in `DATABASE_SSL_CA`. The ECS and private RDS are in `docs/deploy.md`
 
 `courses` stays blocked. The public API has subjects and classes, not an independent course resource, and this hub does not invent one.
 
 Raw API responses, internal API logs, and the school records stay permanently. Leave `RAW_RETENTION_DAYS` and `AUDIT_RETENTION_DAYS` empty.
+
+## Cloud
+
+The ECS and the private RDS are up. Addresses and the applied init script are in `docs/deploy.md`.
 
 ## RDS MySQL
 
