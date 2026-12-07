@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 
 from hub.catalog import DATASETS
+from hub.fixtures import demo_attendance_date
 from hub.db import session_for
 from hub.jobs import enqueue_job
 from hub.models import (
@@ -83,7 +84,7 @@ def test_fixture_sync_publishes_people_and_attendance(synced):
                 AttendanceRecord.student_mb_id == "1",
                 AttendanceRecord.attendance_type == "class",
                 AttendanceRecord.class_mb_id == "801",
-                AttendanceRecord.business_date == date(2026, 11, 10),
+                AttendanceRecord.business_date == demo_attendance_date(),
             )
         ).all()
         assert {row.period for row in periods} == {"1", "2"}
@@ -97,7 +98,7 @@ def test_fixture_sync_publishes_people_and_attendance(synced):
         homeroom = session.scalars(
             select(AttendanceRecord).where(
                 AttendanceRecord.attendance_type == "homeroom",
-                AttendanceRecord.business_date == date(2026, 11, 10),
+                AttendanceRecord.business_date == demo_attendance_date(),
             )
         ).all()
         assert {(row.student_mb_id, row.source_status, row.standard_status, row.category, row.note) for row in homeroom} == {
@@ -108,7 +109,7 @@ def test_fixture_sync_publishes_people_and_attendance(synced):
         class_notes = session.scalars(
             select(AttendanceRecord).where(
                 AttendanceRecord.attendance_type == "class",
-                AttendanceRecord.business_date == date(2026, 11, 10),
+                AttendanceRecord.business_date == demo_attendance_date(),
             )
         ).all()
         assert { (row.student_mb_id, row.class_mb_id, row.period, row.note) for row in class_notes } >= {
@@ -158,7 +159,8 @@ def test_attendance_revision_does_not_add_a_second_fact(synced):
     def resolver(path, params):
         import json
 
-        if path.endswith("/classes/801/attendance/date/2026-11-10"):
+        day = demo_attendance_date().isoformat()
+        if path.endswith(f"/classes/801/attendance/date/{day}"):
             return 200, json.dumps(
                 {
                     "students": [
@@ -175,7 +177,7 @@ def test_attendance_revision_does_not_add_a_second_fact(synced):
             dataset="attendance_class",
             trigger="manual",
             idempotency_key="attendance-revision",
-            scope={"mode": "full", "date_from": "2026-11-10", "date_to": "2026-11-10"},
+            scope={"mode": "full", "date_from": demo_attendance_date().isoformat(), "date_to": demo_attendance_date().isoformat()},
         )
         session.commit()
     finally:
@@ -189,7 +191,7 @@ def test_attendance_revision_does_not_add_a_second_fact(synced):
             select(AttendanceRecord).where(
                 AttendanceRecord.student_mb_id == "1",
                 AttendanceRecord.class_mb_id == "801",
-                AttendanceRecord.business_date == date(2026, 11, 10),
+                AttendanceRecord.business_date == demo_attendance_date(),
                 AttendanceRecord.period == "1",
             )
         ).all()
@@ -253,12 +255,13 @@ def test_attendance_and_behavior_notes_are_served(synced):
     assert created.status_code == 200, created.text
     secret = created.json()["credential"]["secret"]
     headers = {"Authorization": f"Bearer {secret}"}
-    attendance = client.get("/api/v1/attendance?date_from=2026-11-10&date_to=2026-11-10&attendance_type=homeroom", headers=headers)
+    day = demo_attendance_date().isoformat()
+    attendance = client.get(f"/api/v1/attendance?date_from={day}&date_to={day}&attendance_type=homeroom", headers=headers)
     assert attendance.status_code == 200, attendance.text
     assert all("note" in item for item in attendance.json()["data"])
     homeroom = {(item["student_mb_id"], item["note"]) for item in attendance.json()["data"]}
     assert ("2", "left") in homeroom
-    class_day = client.get("/api/v1/attendance?date_from=2026-11-10&date_to=2026-11-10&attendance_type=class", headers=headers)
+    class_day = client.get(f"/api/v1/attendance?date_from={day}&date_to={day}&attendance_type=class", headers=headers)
     assert class_day.status_code == 200, class_day.text
     assert any(item["note"] == "clinic" for item in class_day.json()["data"])
     behavior = client.get("/api/v1/behavior-notes", headers=headers)
@@ -321,7 +324,8 @@ def test_user_can_open_live_reports_only(synced):
     assert {item["key"] for item in reports.json()["reports"]} == {"student_attendance", "teacher_assignments"}
     hidden = viewer.get("/admin/api/analytics/reports/student_roster")
     assert hidden.status_code == 403
-    attendance = viewer.get("/admin/api/analytics/reports/student_attendance?date_from=2026-11-10&date_to=2026-11-10&student=Bob")
+    day = demo_attendance_date().isoformat()
+    attendance = viewer.get(f"/admin/api/analytics/reports/student_attendance?date_from={day}&date_to={day}&student=Bob")
     assert attendance.status_code == 200, attendance.text
     assert "left" in {row["note"] for row in attendance.json()["data"]}
     teaching = viewer.get("/admin/api/analytics/reports/teacher_assignments?subject=English")
@@ -330,7 +334,7 @@ def test_user_can_open_live_reports_only(synced):
     roster = admin.get("/admin/api/analytics/reports/student_roster?student=Ada")
     assert roster.status_code == 200, roster.text
     assert any(row["student_id"] == "S001" for row in roster.json()["data"])
-    daily = admin.get("/admin/api/analytics/reports/attendance_daily?date_from=2026-11-10&date_to=2026-11-10")
+    daily = admin.get(f"/admin/api/analytics/reports/attendance_daily?date_from={day}&date_to={day}")
     assert daily.status_code == 200, daily.text
     assert sum(row["record_count"] for row in daily.json()["data"]) > 0
 
@@ -355,7 +359,7 @@ def test_field_grants_hide_unselected_fields_and_usage_is_counted(synced):
     assert created.status_code == 200, created.text
     secret = created.json()["credential"]["secret"]
     attendance = admin.get(
-        "/api/v1/attendance?date_from=2026-11-10&date_to=2026-11-10",
+        f"/api/v1/attendance?date_from={demo_attendance_date().isoformat()}&date_to={demo_attendance_date().isoformat()}",
         headers={"Authorization": f"Bearer {secret}"},
     )
     assert attendance.status_code == 200, attendance.text
