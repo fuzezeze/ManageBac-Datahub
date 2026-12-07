@@ -47,9 +47,13 @@ These are configuration, not guessed production facts:
 - Attendance history start, status-code list, and which of homeroom or class attendance is enabled
 - Retention days. Empty means the app does not delete
 - Admin OIDC issuer. Local password is the stand-in until that exists
-- RDS account, region, and the CA bundle in `DATABASE_SSL_CA`
+- RDS account and the CA bundle in `DATABASE_SSL_CA`. The Hong Kong ECS and EIP are already up; see `docs/deploy.md`
 
 `courses` stays blocked. The public API has subjects and classes, not an independent course resource, and this hub does not invent one.
+
+## Cloud
+
+The ECS and its EIP are provisioned. RDS is not. Addresses, the SSH alias, and the install order are in `docs/deploy.md`.
 
 ## RDS MySQL
 

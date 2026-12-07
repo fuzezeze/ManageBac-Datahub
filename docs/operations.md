@@ -12,6 +12,8 @@ Run three processes from the same image:
 
 ## RDS MySQL
 
+The ECS that will reach this database, and the EIP in front of the app, are recorded in `docs/deploy.md`. RDS itself is not created yet.
+
 Use one private RDS MySQL 8 instance. Create the four databases and the six users with `scripts/init-mysql.sql`, then replace every development password.
 
 Set `DATABASE_SSL_CA` to the Aliyun RDS CA bundle. The engine then connects with `check_hostname` enabled. Do not open the database to the public internet.
