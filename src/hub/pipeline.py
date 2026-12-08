@@ -546,7 +546,8 @@ def _attendance_homeroom(session, client, job, worker_id: str) -> Counts:
 
 def _attendance_by_owner(session, client, job, worker_id: str, *, owners, path_for, parse, dataset: str) -> Counts:
     days = _date_span(job)
-    scope_key = f"{job.scope.get('date_from')}:{job.scope.get('date_to')}"
+    # Job id keeps a finished hourly window from skipping a later manual run of the same dates.
+    scope_key = f"{job.id}:{job.scope.get('date_from')}:{job.scope.get('date_to')}"
     checkpoint = load_checkpoint(session, school_id=job.school_id, dataset=dataset, scope_key=scope_key)
     resume = date.fromisoformat(checkpoint["next_date"]) if checkpoint.get("next_date") else days[0]
     counts = Counts()

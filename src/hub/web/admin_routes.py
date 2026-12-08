@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Request, Response
@@ -29,7 +29,7 @@ from hub.models import (
     SyncSchedule,
 )
 from hub.reports import ReportError, can_run, list_reports, ordered_keys, run_report, set_report_grants, visible_reports
-from hub.scheduler import ensure_schedules
+from hub.scheduler import attendance_windows, ensure_schedules
 from hub.secrets import hash_password, hash_secret, new_api_key, new_session_token, verify_password
 from hub.timeutil import utcnow
 from hub.web.access import dumps
@@ -286,8 +286,17 @@ def create_job(payload: dict, request: Request):
         if spec.supports_dates:
             if not payload.get("date_from") or not payload.get("date_to"):
                 return _error(400, "DATE_RANGE_REQUIRED", "Attendance sync requires date_from and date_to")
-            scope["date_from"] = payload["date_from"]
-            scope["date_to"] = payload["date_to"]
+            try:
+                start = date.fromisoformat(str(payload["date_from"]))
+                end = date.fromisoformat(str(payload["date_to"]))
+            except ValueError:
+                return _error(400, "DATE_RANGE_INVALID", "date_from and date_to must be YYYY-MM-DD")
+            if end < start:
+                return _error(400, "DATE_RANGE_INVALID", "date_to is before date_from")
+            if (end - start).days + 1 > 370:
+                return _error(400, "DATE_RANGE_INVALID", "Attendance sync is limited to 370 days")
+            scope["date_from"] = start.isoformat()
+            scope["date_to"] = end.isoformat()
         key = str(payload.get("idempotency_key") or "")
         if not key:
             return _error(400, "IDEMPOTENCY_KEY_REQUIRED", "Send an idempotency_key so a double click cannot start two jobs")
@@ -705,18 +714,19 @@ def schedules(request: Request):
             if not spec.scheduled:
                 continue
             row = rows.get(spec.name)
-            data.append(
-                {
-                    "dataset": spec.name,
-                    "blocked": spec.blocked,
-                    "supports_dates": spec.supports_dates,
-                    "cadence": None if row is None else row.cadence,
-                    "hour": None if row is None else row.hour,
-                    "minute": 0 if row is None else row.minute,
-                    "interval_minutes": None if row is None else row.interval_minutes,
-                    "enabled": True if row is None else row.enabled,
-                }
-            )
+            item = {
+                "dataset": spec.name,
+                "blocked": spec.blocked,
+                "supports_dates": spec.supports_dates,
+                "cadence": None if row is None else row.cadence,
+                "hour": None if row is None else row.hour,
+                "minute": 0 if row is None else row.minute,
+                "interval_minutes": None if row is None else row.interval_minutes,
+                "enabled": True if row is None else row.enabled,
+            }
+            if spec.supports_dates:
+                item["windows"] = attendance_windows(item["minute"])
+            data.append(item)
         return _json({"data": data})
     finally:
         session.close()
@@ -735,6 +745,45 @@ def update_schedule(dataset: str, payload: dict, request: Request):
         row = session.get(SyncSchedule, dataset)
         if row is None:
             return _error(404, "DATASET_UNKNOWN", "Unknown dataset")
+        if spec.supports_dates:
+            if "cadence" in payload and payload.get("cadence") not in {None, "hourly"}:
+                return _error(
+                    400,
+                    "CADENCE_INVALID",
+                    "Attendance uses three fixed windows. Only the hourly minute and the on/off switch can change.",
+                )
+            try:
+                minute = int(payload.get("minute", row.minute))
+            except (TypeError, ValueError):
+                return _error(400, "CADENCE_INVALID", "Minute must be a number")
+            if not 0 <= minute <= 59:
+                return _error(400, "CADENCE_INVALID", "Minute must be between 0 and 59")
+            row.cadence = "hourly"
+            row.hour = None
+            row.minute = minute
+            row.interval_minutes = None
+            if "enabled" in payload:
+                row.enabled = bool(payload.get("enabled"))
+            _audit(
+                session,
+                user,
+                "update_schedule",
+                dataset,
+                {"cadence": row.cadence, "minute": row.minute, "enabled": row.enabled, "windows": 3},
+            )
+            session.commit()
+            return _json(
+                {
+                    "dataset": dataset,
+                    "cadence": row.cadence,
+                    "hour": row.hour,
+                    "minute": row.minute,
+                    "interval_minutes": row.interval_minutes,
+                    "enabled": row.enabled,
+                    "supports_dates": True,
+                    "windows": attendance_windows(row.minute),
+                }
+            )
         cadence = str(payload.get("cadence") or row.cadence)
         if cadence not in {"daily", "hourly", "interval"}:
             return _error(400, "CADENCE_INVALID", "Cadence must be daily, hourly, or interval")
