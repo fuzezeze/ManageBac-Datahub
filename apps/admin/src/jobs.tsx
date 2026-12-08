@@ -27,6 +27,11 @@ type Job = {
   finished_at: string | null;
 };
 
+type ScheduleWindow = {
+  kind: string;
+  label: string;
+};
+
 type Schedule = {
   dataset: string;
   blocked: boolean;
@@ -36,6 +41,7 @@ type Schedule = {
   minute: number;
   interval_minutes: number | null;
   enabled: boolean;
+  windows?: ScheduleWindow[];
 };
 
 type JobDetail = {
@@ -57,6 +63,7 @@ function live(status: string): boolean {
 }
 
 function cadenceLabel(row: Schedule): string {
+  if (row.supports_dates && row.windows?.length) return row.windows.map((item) => item.label).join("; ");
   if (row.cadence === "daily") return `Daily at ${pad(row.hour)}:${pad(row.minute)}`;
   if (row.cadence === "hourly") return `Hourly at :${pad(row.minute)}`;
   if (row.cadence === "interval") return `Every ${row.interval_minutes ?? 0} min`;
@@ -247,7 +254,17 @@ export function JobsPage({ zone }: { zone: string }) {
                 schedules.map((row) => (
                   <tr key={row.dataset}>
                     <td>{datasetLabel(row.dataset)}</td>
-                    <td>{cadenceLabel(row)}</td>
+                    <td>
+                      {row.supports_dates && row.windows?.length ? (
+                        <ul className="windows">
+                          {row.windows.map((item) => (
+                            <li key={item.kind}>{item.label}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        cadenceLabel(row)
+                      )}
+                    </td>
                     <td>
                       <button
                         type="button"
@@ -427,6 +444,7 @@ function QueueDialog({
             </label>
           </div>
         ) : null}
+        {current?.supports_dates ? <p className="hint">Pick the dates yourself. One run can cover at most 370 days.</p> : null}
         <ErrorBanner message={error} />
         <button type="submit" className="primary" disabled={busy || !dataset}>
           {busy ? "Queuing…" : "Queue sync"}
@@ -460,10 +478,10 @@ function ScheduleDialog({
     try {
       await onSave({
         ...schedule,
-        cadence,
-        hour: cadence === "daily" ? hour : null,
+        cadence: schedule.supports_dates ? "hourly" : cadence,
+        hour: schedule.supports_dates ? null : cadence === "daily" ? hour : null,
         minute,
-        interval_minutes: cadence === "interval" ? interval : null,
+        interval_minutes: schedule.supports_dates ? null : cadence === "interval" ? interval : null,
         enabled,
       });
     } catch (err) {
@@ -471,6 +489,33 @@ function ScheduleDialog({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (schedule.supports_dates) {
+    return (
+      <Dialog title={`Schedule ${datasetLabel(schedule.dataset)}`} onClose={onClose}>
+        <form className="stack" onSubmit={submit}>
+          <p className="hint">Three windows share this switch. The clocks stay fixed.</p>
+          <ul className="windows">
+            {(schedule.windows ?? []).map((item) => (
+              <li key={item.kind}>{item.kind === "hour" ? `Hourly at :${pad(minute)}, current day` : item.label}</li>
+            ))}
+          </ul>
+          <label className="field">
+            Hourly minute
+            <input type="number" min={0} max={59} value={minute} onChange={(event) => setMinute(Number(event.target.value))} />
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />
+            Enabled
+          </label>
+          <ErrorBanner message={error} />
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? "Saving…" : "Save schedule"}
+          </button>
+        </form>
+      </Dialog>
+    );
   }
 
   return (

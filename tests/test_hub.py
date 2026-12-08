@@ -391,6 +391,147 @@ def test_admin_can_set_dataset_sync_frequency(synced):
     assert row["enabled"] is True
 
 
+def test_attendance_tick_keeps_three_windows_on_one_row(synced):
+    from datetime import datetime, timedelta
+
+    from hub.config import get_settings
+    from hub.timeutil import utcnow
+    from hub.worker import claim_job
+
+    zone = get_settings().zone()
+    sunday = datetime(2026, 12, 6, 4, 30, tzinfo=zone)
+    tick(sunday)
+    tick(sunday)
+    session = session_for("sync")
+    try:
+        class_rows = [
+            row
+            for row in session.scalars(select(SyncJob).where(SyncJob.dataset == "attendance_class")).all()
+            if row.scope.get("date_to") == "2026-12-06"
+        ]
+        by_start = {row.scope["date_from"]: row for row in class_rows}
+        assert set(by_start) == {"2026-12-06", "2026-11-29", "2026-11-06"}
+        assert ":hour:" in by_start["2026-12-06"].idempotency_key
+        assert by_start["2026-11-29"].idempotency_key == "schedule:attendance_class:day:2026-12-06"
+        year, week, _weekday = date(2026, 12, 6).isocalendar()
+        assert by_start["2026-11-06"].idempotency_key == f"schedule:attendance_class:week:{year}-W{week:02d}"
+        homeroom = {
+            row.scope["date_from"]
+            for row in session.scalars(select(SyncJob).where(SyncJob.dataset == "attendance_homeroom")).all()
+            if row.scope.get("date_to") == "2026-12-06"
+        }
+        assert homeroom == set(by_start)
+        notes = session.scalars(select(SyncJob).where(SyncJob.dataset == "behavior_notes")).all()
+        assert notes
+        assert all(":hour:" not in row.idempotency_key and ":week:" not in row.idempotency_key for row in notes)
+        assert session.scalar(select(func.count()).select_from(SyncJob).where(SyncJob.dataset == "courses")) == 0
+        weekly = by_start["2026-11-06"]
+        weekly.status = "running"
+        weekly.locked_by = "window-hold"
+        weekly.lease_expires_at = utcnow() + timedelta(hours=1)
+        session.commit()
+        held_id = weekly.id
+        week_keys = {
+            row.idempotency_key
+            for row in session.scalars(select(SyncJob).where(SyncJob.dataset == "attendance_class")).all()
+            if ":week:" in row.idempotency_key
+        }
+    finally:
+        session.close()
+
+    session = session_for("sync")
+    try:
+        claimed_other = 0
+        for _ in range(40):
+            claimed = claim_job(session, "window-probe")
+            if claimed is None:
+                break
+            assert claimed.dataset != "attendance_class"
+            claimed_other += 1
+            claimed.status = "succeeded"
+            claimed.locked_by = None
+            claimed.lease_expires_at = None
+            session.commit()
+        assert claimed_other >= 1
+        waiting = [
+            row.scope["date_from"]
+            for row in session.scalars(select(SyncJob).where(SyncJob.dataset == "attendance_class", SyncJob.status == "queued")).all()
+            if row.scope.get("date_to") == "2026-12-06"
+        ]
+        assert set(waiting) == {"2026-12-06", "2026-11-29"}
+        held = session.get(SyncJob, held_id)
+        held.status = "queued"
+        held.locked_by = None
+        held.lease_expires_at = None
+        session.commit()
+    finally:
+        session.close()
+
+    tick(datetime(2026, 12, 7, 10, 0, tzinfo=zone))
+    tick(datetime(2026, 12, 1, 2, 30, tzinfo=zone))
+    session = session_for("sync")
+    try:
+        rows = session.scalars(select(SyncJob).where(SyncJob.dataset == "attendance_class")).all()
+        monday = [row for row in rows if row.scope.get("date_to") == "2026-12-07"]
+        assert {row.scope["date_from"] for row in monday} == {"2026-12-07", "2026-11-30"}
+        assert all(":week:" not in row.idempotency_key for row in monday)
+        keys = {row.idempotency_key for row in rows}
+        assert "schedule:attendance_class:day:2026-12-01" not in keys
+        assert week_keys == {row.idempotency_key for row in rows if ":week:" in row.idempotency_key}
+        session.execute(
+            text(
+                "UPDATE hub_ops.sync_jobs SET status = 'succeeded', locked_by = NULL, lease_expires_at = NULL "
+                "WHERE status IN ('queued', 'running', 'retry_wait')"
+            )
+        )
+        session.commit()
+    finally:
+        session.close()
+
+
+def test_attendance_schedule_stays_one_switch(synced):
+    app = create_app()
+    admin = TestClient(app)
+    login = admin.post("/admin/api/login", json={"email": "admin@example.com", "password": "change-me"})
+    csrf = login.json()["csrf_token"]
+    headers = {"x-csrf-token": csrf}
+    listed = admin.get("/admin/api/schedules")
+    row = next(item for item in listed.json()["data"] if item["dataset"] == "attendance_class")
+    assert [item["kind"] for item in row["windows"]] == ["hour", "day", "week"]
+    assert row["windows"][0]["label"] == "Hourly at :15, current day"
+    assert row["windows"][1]["label"] == "Daily at 03:00, 8 days including today"
+    assert row["windows"][2]["label"] == "Sunday at 04:00, 31 days including today"
+    rejected = admin.patch(
+        "/admin/api/schedules/attendance_class",
+        json={"cadence": "daily", "hour": 2, "minute": 0, "enabled": True},
+        headers=headers,
+    )
+    assert rejected.status_code == 400
+    assert rejected.json()["error"]["code"] == "CADENCE_INVALID"
+    updated = admin.patch(
+        "/admin/api/schedules/attendance_class",
+        json={"cadence": "hourly", "minute": 15, "enabled": True},
+        headers=headers,
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["cadence"] == "hourly"
+    assert updated.json()["minute"] == 15
+    assert len(updated.json()["windows"]) == 3
+    too_long = admin.post(
+        "/admin/api/jobs",
+        json={
+            "dataset": "attendance_class",
+            "mode": "full",
+            "date_from": "2025-01-01",
+            "date_to": "2026-01-06",
+            "idempotency_key": "attendance-over-370",
+        },
+        headers=headers,
+    )
+    assert too_long.status_code == 400
+    assert too_long.json()["error"]["code"] == "DATE_RANGE_INVALID"
+
+
 def test_cursor_cannot_be_reused_for_a_different_filter(synced):
     app = create_app()
     client = TestClient(app)

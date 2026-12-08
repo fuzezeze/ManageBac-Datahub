@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     page_size_max: int = 200
     attendance_max_days: int = 31
     attendance_lookback_days: int = 7
+    attendance_daily_hour: int = 3
+    attendance_daily_minute: int = 0
+    # Monday is 0 and Sunday is 6, matching datetime.weekday().
+    attendance_weekly_weekday: int = 6
+    attendance_weekly_hour: int = 4
+    attendance_weekly_minute: int = 0
+    attendance_weekly_lookback_days: int = 30
     freshness_hours: int = 36
     attendance_freshness_hours: int = 6
     strict_freshness: bool = False
@@ -48,6 +55,34 @@ class Settings(BaseSettings):
     # None keeps the rows permanently. The school chose not to expire raw responses or audit logs.
     raw_retention_days: int | None = None
     audit_retention_days: int | None = None
+
+    @field_validator("attendance_daily_hour", "attendance_weekly_hour")
+    @classmethod
+    def _clock_hour(cls, value: int) -> int:
+        if not 0 <= value <= 23:
+            raise ValueError("hour must be from 0 to 23")
+        return value
+
+    @field_validator("attendance_daily_minute", "attendance_weekly_minute")
+    @classmethod
+    def _clock_minute(cls, value: int) -> int:
+        if not 0 <= value <= 59:
+            raise ValueError("minute must be from 0 to 59")
+        return value
+
+    @field_validator("attendance_weekly_weekday")
+    @classmethod
+    def _weekday(cls, value: int) -> int:
+        if not 0 <= value <= 6:
+            raise ValueError("weekday must be from 0 (Monday) to 6 (Sunday)")
+        return value
+
+    @field_validator("attendance_lookback_days", "attendance_weekly_lookback_days")
+    @classmethod
+    def _lookback(cls, value: int) -> int:
+        if not 0 <= value <= 369:
+            raise ValueError("lookback must leave at most 370 calendar days")
+        return value
 
     @field_validator("raw_retention_days", "audit_retention_days", mode="before")
     @classmethod
