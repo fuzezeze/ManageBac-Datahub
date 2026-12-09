@@ -1000,6 +1000,8 @@ def test_school_calendar_defines_attendance_days(synced):
 
 def test_live_calendar_shape_and_unknown_program_404(synced):
     def resolver(path, params):
+        if "/academic-years/27326/calendar" in path:
+            return 400, json.dumps({"error": "Attendance is not configured"})
         if "/programs/myp/" in path and path.endswith("/calendar"):
             return 404, json.dumps({"error": "Couldn't find Program for code myp"})
         if "/programs/ps/" in path and path.endswith("/calendar"):
@@ -1020,7 +1022,7 @@ def test_live_calendar_shape_and_unknown_program_404(synced):
     session = session_for("sync")
     try:
         anchor = session.scalars(select(SyncJob.id)).first()
-        for mb_id, program in (("92448", "ps"), ("229", "myp")):
+        for mb_id, program in (("92448", "ps"), ("229", "myp"), ("27326", "diploma")):
             session.add(
                 AcademicYear(
                     school_id=get_settings().school_id,
@@ -1048,10 +1050,26 @@ def test_live_calendar_shape_and_unknown_program_404(synced):
     finally:
         session.close()
     try:
-        _run_with(job_id, resolver, "calendar-live-shape")
+        client = _run_with(job_id, resolver, "calendar-live-shape")
+        calendar_calls = [path for path, _params in client.calls if path.endswith("/calendar")]
+        assert any("/academic-years/27326/" in path for path in calendar_calls)
+        assert any("/academic-years/92448/" in path for path in calendar_calls)
+        assert any("/programs/diploma/academic-years/100/" in path for path in calendar_calls)
         session = session_for("sync")
         try:
             assert session.get(SyncJob, job_id).status == "succeeded"
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SchoolCalendar)
+                    .where(SchoolCalendar.academic_year_mb_id == "27326")
+                )
+                == 0
+            )
+            unavailable = session.scalars(
+                select(QualityIssue).where(QualityIssue.job_id == job_id, QualityIssue.code == "calendar_unavailable")
+            ).one()
+            assert unavailable.mb_id == "27326"
             day = session.scalars(
                 select(SchoolCalendarDay).where(
                     SchoolCalendarDay.program_code == "ps",
@@ -1077,7 +1095,9 @@ def test_live_calendar_shape_and_unknown_program_404(synced):
         try:
             session.execute(text("DELETE FROM hub_core.school_calendar_days WHERE program_code = 'ps'"))
             session.execute(text("DELETE FROM hub_core.school_calendars WHERE program_code = 'ps'"))
-            session.execute(text("DELETE FROM hub_core.academic_years WHERE mb_id IN ('92448', '229')"))
+            session.execute(text("DELETE FROM hub_core.school_calendar_days WHERE academic_year_mb_id = '27326'"))
+            session.execute(text("DELETE FROM hub_core.school_calendars WHERE academic_year_mb_id = '27326'"))
+            session.execute(text("DELETE FROM hub_core.academic_years WHERE mb_id IN ('92448', '229', '27326')"))
             session.commit()
         finally:
             session.close()
