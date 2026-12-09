@@ -21,7 +21,7 @@ type Job = {
   scope: Record<string, string>;
   requested_by: string | null;
   error_summary: string | null;
-  counts: Record<string, number>;
+  counts: Record<string, number | string[]>;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -53,7 +53,7 @@ type JobDetail = {
     finished_at: string | null;
     error_code: string | null;
     error_summary: string | null;
-    counts: Record<string, number>;
+    counts: Record<string, number | string[]>;
   }>;
   quality_issues: Array<{ code: string; message: string; mb_id: string | null }>;
 };

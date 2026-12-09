@@ -1,3 +1,4 @@
+import json
 from datetime import date
 
 import pytest
@@ -5,20 +6,26 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 
 from hub.catalog import DATASETS
-from hub.fixtures import demo_attendance_date
+from hub.config import get_settings
+from hub.connector import AttendanceNotConfigured, ContractError, ManageBacClient, TransientError
+from hub.fixtures import demo_attendance_date, resolve_fixture
 from hub.db import session_for
 from hub.jobs import enqueue_job
 from hub.models import (
+    ApiResponse,
     AttendanceRecord,
     AttendanceRevision,
     BehaviorNote,
+    ClassGroup,
     RelationshipObservation,
     Student,
     StudentClass,
+    SyncAttempt,
     SyncJob,
     TeacherClass,
     YearGroupAdvisor,
 )
+from hub.worker import run_once
 from hub.scheduler import tick
 from hub.seed import drain
 from hub.web.admin_routes import ensure_bootstrap_admin
@@ -198,6 +205,216 @@ def test_attendance_revision_does_not_add_a_second_fact(synced):
         assert len(rows) == 1
         assert rows[0].source_status == "Absent"
         assert session.scalar(select(func.count()).select_from(AttendanceRevision).where(AttendanceRevision.attendance_record_id == rows[0].id)) == 1
+    finally:
+        session.close()
+
+
+UNCONFIGURED = "Attendance is not configured"
+
+
+def _class_id(path: str) -> str:
+    marker = "/classes/" if "/classes/" in path else "classes/"
+    return path.split(marker, 1)[1].split("/", 1)[0]
+
+
+def _class_date_calls(calls) -> list[str]:
+    return [path for path, _params in calls if path.startswith("classes/") and "/attendance/date/" in path]
+
+
+def _present_body() -> str:
+    return json.dumps({"students": [{"id": 1, "attendance": {"1": {"status": "Present", "note": "kept"}}}]})
+
+
+def _enqueue_dates(dataset: str, start: str, end: str, key: str):
+    session = session_for("sync")
+    try:
+        job = enqueue_job(
+            session,
+            dataset=dataset,
+            trigger="manual",
+            idempotency_key=key,
+            scope={"mode": "full", "date_from": start, "date_to": end},
+        )
+        session.commit()
+        return job.id
+    finally:
+        session.close()
+
+
+def _run_with(job_id, resolver, worker: str) -> ManageBacClient:
+    client = ManageBacClient(get_settings(), resolver=resolver)
+    assert run_once(worker, client)
+    return client
+
+
+def test_unconfigured_attendance_matches_only_the_exact_error():
+    queued: list[tuple[int, str]] = []
+
+    def resolver(_path, _params):
+        return queued.pop(0)
+
+    client = ManageBacClient(get_settings(), resolver=resolver)
+    exact = json.dumps({"error": UNCONFIGURED})
+
+    def expect(status: int, body: str, *, flag: bool, exc: type[Exception]) -> None:
+        queued.append((status, body))
+        with pytest.raises(exc) as caught:
+            client.get_page("classes/1/attendance/date/2026-01-15", accept_unconfigured_attendance=flag)
+        assert type(caught.value) is exc
+
+    expect(400, exact, flag=True, exc=AttendanceNotConfigured)
+    expect(400, json.dumps({"error": UNCONFIGURED, "class_id": 1}), flag=True, exc=AttendanceNotConfigured)
+    expect(400, exact, flag=False, exc=ContractError)
+    expect(400, json.dumps({"error": "Attendance is not configured."}), flag=True, exc=ContractError)
+    expect(400, json.dumps({"error": "attendance is not configured"}), flag=True, exc=ContractError)
+    expect(400, json.dumps({"error": " Attendance is not configured"}), flag=True, exc=ContractError)
+    expect(400, json.dumps({"errors": UNCONFIGURED}), flag=True, exc=ContractError)
+    expect(400, json.dumps({"error": {"message": UNCONFIGURED}}), flag=True, exc=ContractError)
+    expect(400, UNCONFIGURED, flag=True, exc=ContractError)
+    expect(400, json.dumps([UNCONFIGURED]), flag=True, exc=ContractError)
+    expect(400, json.dumps({"error": "Something else"}), flag=True, exc=ContractError)
+    expect(500, exact, flag=True, exc=TransientError)
+    queued.append((200, json.dumps({"students": []})))
+    page = client.get_page("classes/1/attendance/date/2026-01-15", accept_unconfigured_attendance=True)
+    assert page.status == 200
+    assert page.payload == {"students": []}
+
+
+def test_class_attendance_skips_unconfigured_classes_and_commits_the_rest(synced):
+    state = {"skipped": None}
+
+    def resolver(path, _params):
+        if "/classes/" in path and "/attendance/date/" in path:
+            class_id = _class_id(path)
+            if state["skipped"] is None:
+                state["skipped"] = class_id
+            if class_id == state["skipped"]:
+                return 400, json.dumps({"error": UNCONFIGURED})
+            return 200, _present_body()
+        return 200, json.dumps(resolve_fixture(path, _params))
+
+    job_id = _enqueue_dates("attendance_class", "2026-01-15", "2026-01-16", "attendance-skip-unconfigured")
+    client = _run_with(job_id, resolver, "skip-unconfigured")
+    session = session_for("sync")
+    try:
+        owners = list(session.scalars(select(ClassGroup.mb_id)).all())
+        skipped = state["skipped"]
+        assert skipped in owners
+        paths = _class_date_calls(client.calls)
+        assert len(paths) == len(owners) * 2
+        assert [_class_id(path) for path in paths].count(skipped) == 2
+        job = session.get(SyncJob, job_id)
+        assert job.status == "succeeded"
+        assert job.counts["skipped_classes"] == [skipped]
+        assert job.counts["created"] >= 1
+        attempt = session.scalars(select(SyncAttempt).where(SyncAttempt.job_id == job_id)).one()
+        assert attempt.status == "succeeded"
+        assert attempt.counts["skipped_classes"] == [skipped]
+        rows = session.scalars(
+            select(AttendanceRecord).where(
+                AttendanceRecord.sync_job_id == job_id,
+                AttendanceRecord.attendance_type == "class",
+            )
+        ).all()
+        assert rows
+        assert {row.class_mb_id for row in rows} == set(owners) - {skipped}
+        assert {row.business_date for row in rows} == {date(2026, 1, 15), date(2026, 1, 16)}
+        assert all(row.note == "kept" for row in rows)
+        raw = session.scalars(select(ApiResponse).where(ApiResponse.job_id == job_id)).all()
+        assert raw
+        assert all(f"/classes/{skipped}/" not in row.endpoint for row in raw)
+    finally:
+        session.close()
+
+
+def test_class_attendance_other_400_fails_without_requesting_the_next_class(synced):
+    def resolver(path, params):
+        if "/classes/" in path and "/attendance/date/" in path:
+            return 400, json.dumps({"error": "Attendance is not configured."})
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    job_id = _enqueue_dates("attendance_class", "2026-02-02", "2026-02-02", "attendance-other-400")
+    client = _run_with(job_id, resolver, "other-400")
+    session = session_for("sync")
+    try:
+        assert len(_class_date_calls(client.calls)) == 1
+        job = session.get(SyncJob, job_id)
+        assert job.status == "failed"
+        assert job.error_code == "contract"
+        assert "skipped_classes" not in (job.counts or {})
+        assert session.scalar(select(func.count()).select_from(AttendanceRecord).where(AttendanceRecord.sync_job_id == job_id)) == 0
+    finally:
+        session.close()
+
+
+def test_class_attendance_stops_the_job_when_a_later_400_is_not_unconfigured(synced):
+    state = {"skipped": None}
+
+    def resolver(path, params):
+        if "/classes/" in path and "/attendance/date/" in path:
+            class_id = _class_id(path)
+            if state["skipped"] is None:
+                state["skipped"] = class_id
+                return 400, json.dumps({"error": UNCONFIGURED})
+            return 400, json.dumps({"error": "Something else"})
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    job_id = _enqueue_dates("attendance_class", "2026-02-03", "2026-02-03", "attendance-skip-then-400")
+    client = _run_with(job_id, resolver, "skip-then-400")
+    session = session_for("sync")
+    try:
+        owners = list(session.scalars(select(ClassGroup.mb_id)).all())
+        assert len(owners) >= 2
+        assert len(_class_date_calls(client.calls)) == 2
+        job = session.get(SyncJob, job_id)
+        assert job.status == "failed"
+        assert job.error_code == "contract"
+        assert "skipped_classes" not in (job.counts or {})
+        assert session.scalar(select(func.count()).select_from(AttendanceRecord).where(AttendanceRecord.sync_job_id == job_id)) == 0
+    finally:
+        session.close()
+
+
+def test_class_attendance_5xx_fails_the_job_even_with_the_unconfigured_message(synced):
+    def resolver(path, params):
+        if "/classes/" in path and "/attendance/date/" in path:
+            return 500, json.dumps({"error": UNCONFIGURED})
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    job_id = _enqueue_dates("attendance_class", "2026-02-04", "2026-02-04", "attendance-5xx")
+    client = _run_with(job_id, resolver, "class-5xx")
+    session = session_for("sync")
+    try:
+        assert len(_class_date_calls(client.calls)) == 1
+        job = session.get(SyncJob, job_id)
+        assert job.status == "retry_wait"
+        assert job.error_code == "transient"
+        assert "skipped_classes" not in (job.counts or {})
+        assert session.scalar(select(func.count()).select_from(AttendanceRecord).where(AttendanceRecord.sync_job_id == job_id)) == 0
+        job.status = "failed"
+        job.run_after = None
+        session.commit()
+    finally:
+        session.close()
+
+
+def test_homeroom_attendance_still_fails_when_attendance_is_not_configured(synced):
+    def resolver(path, params):
+        if "/homeroom/attendance/date/" in path:
+            return 400, json.dumps({"error": UNCONFIGURED})
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    job_id = _enqueue_dates("attendance_homeroom", "2026-02-05", "2026-02-05", "homeroom-unconfigured")
+    client = _run_with(job_id, resolver, "homeroom-unconfigured")
+    session = session_for("sync")
+    try:
+        homeroom_calls = [path for path, _params in client.calls if "/homeroom/attendance/date/" in path]
+        assert len(homeroom_calls) == 1
+        job = session.get(SyncJob, job_id)
+        assert job.status == "failed"
+        assert job.error_code == "contract"
+        assert "skipped_classes" not in (job.counts or {})
+        assert session.scalar(select(func.count()).select_from(AttendanceRecord).where(AttendanceRecord.sync_job_id == job_id)) == 0
     finally:
         session.close()
 
