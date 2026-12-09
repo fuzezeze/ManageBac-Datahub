@@ -103,11 +103,18 @@ export function formatNumber(value: number | null | undefined): string {
   return new Intl.NumberFormat("en").format(value);
 }
 
-export function formatCounts(counts: Record<string, number> | null | undefined): string {
+export function formatCounts(counts: Record<string, number | string[]> | null | undefined): string {
   if (!counts || !Object.keys(counts).length) return "—";
-  const parts = Object.entries(counts).filter(([, count]) => count);
+  const parts: string[] = [];
+  for (const [key, count] of Object.entries(counts)) {
+    if (typeof count === "number") {
+      if (count) parts.push(`${formatNumber(count)} ${key}`);
+      continue;
+    }
+    if (key === "skipped_classes" && count.length) parts.push(`skipped ${count.join(", ")}`);
+  }
   if (!parts.length) return "No changes";
-  return parts.map(([key, count]) => `${formatNumber(count)} ${key}`).join(" · ");
+  return parts.join(" · ");
 }
 
 export function positiveInt(value: string): number | null {

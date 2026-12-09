@@ -35,6 +35,21 @@ class ContractError(ManageBacError):
     code = "contract"
 
 
+# ManageBac returns this exact error when a class has no attendance module.
+ATTENDANCE_NOT_CONFIGURED = "Attendance is not configured"
+
+
+class AttendanceNotConfigured(ContractError):
+    """A class-date request reported that attendance is not configured.
+
+    Only class attendance catches this. Other callers still fail the job.
+    """
+
+    def __init__(self, path: str):
+        super().__init__(f"ManageBac returned 400 for {path}")
+        self.path = path
+
+
 @dataclass
 class Page:
     endpoint: str
@@ -138,7 +153,14 @@ class ManageBacClient:
         self._token_until = now + timedelta(seconds=max(expires_in - 60, 30))
         return self._token
 
-    def get_page(self, path: str, params: dict | None = None, *, collection_key: str | None = None) -> Page:
+    def get_page(
+        self,
+        path: str,
+        params: dict | None = None,
+        *,
+        collection_key: str | None = None,
+        accept_unconfigured_attendance: bool = False,
+    ) -> Page:
         query = dict(params or {})
         if "modified_since" in query and "deleted_since" in query:
             raise ContractError("modified_since and deleted_since must not be combined")
@@ -157,7 +179,15 @@ class ManageBacClient:
             status = response.status_code
             body = response.text
             headers = {key.lower(): value for key, value in response.headers.items()}
-        return self._interpret(url_path, query, status, body, headers, collection_key)
+        return self._interpret(
+            url_path,
+            query,
+            status,
+            body,
+            headers,
+            collection_key,
+            accept_unconfigured_attendance=accept_unconfigured_attendance,
+        )
 
     def _interpret(
         self,
@@ -167,6 +197,8 @@ class ManageBacClient:
         body: str,
         headers: dict[str, str],
         collection_key: str | None,
+        *,
+        accept_unconfigured_attendance: bool = False,
     ) -> Page:
         if status == 429:
             raise RateLimited(_retry_after_values(headers.get("retry-after")))
@@ -176,6 +208,8 @@ class ManageBacClient:
             raise TransientError(f"ManageBac returned {status} for {path}")
         if status == 404:
             raise ContractError(f"ManageBac returned 404 for {path}")
+        if status == 400 and accept_unconfigured_attendance and _json_error_is(body, ATTENDANCE_NOT_CONFIGURED):
+            raise AttendanceNotConfigured(path)
         if status != 200:
             raise ContractError(f"ManageBac returned {status} for {path}")
         try:
@@ -216,6 +250,16 @@ class ManageBacClient:
             else:
                 return
         raise ContractError("pagination exceeded 10000 pages")
+
+
+def _json_error_is(body: str, expected: str) -> bool:
+    try:
+        payload = json.loads(body) if body else None
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return payload.get("error") == expected
 
 
 def _retry_after(response: httpx.Response) -> float:

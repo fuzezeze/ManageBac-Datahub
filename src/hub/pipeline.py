@@ -1,5 +1,5 @@
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from uuid import UUID
 
@@ -8,7 +8,16 @@ from sqlalchemy.orm import Session
 
 from hub.catalog import DATASETS
 from hub.config import get_settings
-from hub.connector import AuthError, ContractError, ManageBacClient, ManageBacError, Page, RateLimited, TransientError
+from hub.connector import (
+    AttendanceNotConfigured,
+    AuthError,
+    ContractError,
+    ManageBacClient,
+    ManageBacError,
+    Page,
+    RateLimited,
+    TransientError,
+)
 from hub.models import (
     BehaviorNote,
     ClassGroup,
@@ -70,12 +79,17 @@ class Counts:
     archived: int = 0
     errors: int = 0
     fetched: int = 0
+    skipped_classes: list[str] = field(default_factory=list)
 
     def add(self, kind: str) -> None:
         setattr(self, kind, getattr(self, kind) + 1)
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        payload = asdict(self)
+        skipped = payload.pop("skipped_classes")
+        if skipped:
+            payload["skipped_classes"] = skipped
+        return payload
 
 
 def run_dataset(session: Session, client: ManageBacClient, job, worker_id: str) -> Counts:
@@ -528,6 +542,7 @@ def _attendance_class(session, client, job, worker_id: str) -> Counts:
         path_for=lambda owner, day: f"classes/{owner}/attendance/date/{day.isoformat()}",
         parse=lambda payload, owner, day: parse_class_attendance(payload, class_mb_id=str(owner), business_date=day),
         dataset="attendance_class",
+        accept_unconfigured=True,
     )
 
 
@@ -544,7 +559,18 @@ def _attendance_homeroom(session, client, job, worker_id: str) -> Counts:
     )
 
 
-def _attendance_by_owner(session, client, job, worker_id: str, *, owners, path_for, parse, dataset: str) -> Counts:
+def _attendance_by_owner(
+    session,
+    client,
+    job,
+    worker_id: str,
+    *,
+    owners,
+    path_for,
+    parse,
+    dataset: str,
+    accept_unconfigured: bool = False,
+) -> Counts:
     days = _date_span(job)
     # Job id keeps a finished hourly window from skipping a later manual run of the same dates.
     scope_key = f"{job.id}:{job.scope.get('date_from')}:{job.scope.get('date_to')}"
@@ -557,7 +583,15 @@ def _attendance_by_owner(session, client, job, worker_id: str, *, owners, path_f
             continue
         drafts = []
         for owner in owners:
-            page = client.get_page(path_for(owner, day))
+            try:
+                page = client.get_page(path_for(owner, day), accept_unconfigured_attendance=accept_unconfigured)
+            except AttendanceNotConfigured:
+                owner_id = str(owner)
+                if owner_id not in counts.skipped_classes:
+                    counts.skipped_classes.append(owner_id)
+                    logger.info("class %s attendance is not configured; skipping", owner_id)
+                extend_lease(session, job.id, worker_id, settings.worker_lease_seconds)
+                continue
             _store_pages(session, job, [page])
             extend_lease(session, job.id, worker_id, settings.worker_lease_seconds)
             drafts.extend(parse(page.payload, owner, day))
