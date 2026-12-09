@@ -19,10 +19,13 @@ from hub.connector import (
     TransientError,
 )
 from hub.models import (
+    AcademicYear,
     BehaviorNote,
     ClassGroup,
     ConnectionCheck,
     DatasetSyncState,
+    SchoolCalendar,
+    SchoolCalendarDay,
     Student,
     StudentClass,
     StudentYearGroup,
@@ -38,6 +41,7 @@ from hub.normalize import (
     parse_behavior_notes,
     parse_class_attendance,
     parse_homeroom_attendance,
+    parse_school_calendar,
     student_ids_from_membership,
     teacher_refs_from_class,
 )
@@ -55,6 +59,7 @@ from hub.publish import (
     save_raw,
     upsert_behavior_note,
     upsert_class,
+    upsert_school_calendar,
     upsert_student,
     upsert_student_class,
     upsert_student_year_group,
@@ -80,15 +85,17 @@ class Counts:
     errors: int = 0
     fetched: int = 0
     skipped_classes: list[str] = field(default_factory=list)
+    skipped_empty: list[str] = field(default_factory=list)
 
     def add(self, kind: str) -> None:
         setattr(self, kind, getattr(self, kind) + 1)
 
     def as_dict(self) -> dict:
         payload = asdict(self)
-        skipped = payload.pop("skipped_classes")
-        if skipped:
-            payload["skipped_classes"] = skipped
+        for key in ("skipped_classes", "skipped_empty"):
+            values = payload.pop(key)
+            if values:
+                payload[key] = values
         return payload
 
 
@@ -111,6 +118,7 @@ def run_dataset(session: Session, client: ManageBacClient, job, worker_id: str) 
     handlers = {
         "connection_check": _connection_check,
         "academic_years": _academic_years,
+        "school_calendars": _school_calendars,
         "subjects": _subjects,
         "teachers": _teachers,
         "students": _students,
@@ -154,11 +162,23 @@ def _bump_from(counts: Counts, kind: str) -> None:
         counts.add(kind)
 
 
+def _beat(session, job, worker_id: str) -> None:
+    extend_lease(session, job.id, worker_id, get_settings().worker_lease_seconds)
+
+
+def _collect_pages(session, client, job, worker_id: str, path: str, params: dict, collection: str) -> list[Page]:
+    pages: list[Page] = []
+    for page in client.paginate(path, params, collection):
+        pages.append(page)
+        _beat(session, job, worker_id)
+    return pages
+
+
 def _academic_years(session: Session, client: ManageBacClient, job, worker_id: str) -> Counts:
     page = client.get_page("school/academic-years")
     _store_pages(session, job, [page])
     parsed = iter_academic_years(page.payload)
-    counts = Counts(fetched=page.record_count)
+    counts = Counts(fetched=page.record_count or len(parsed))
     now = utcnow()
     assert_lease(session, job.id, worker_id)
     for item in parsed:
@@ -170,6 +190,55 @@ def _academic_years(session: Session, client: ManageBacClient, job, worker_id: s
                 counts,
                 upsert_term(session, item["program_code"], str(item["year"]["id"]), term, school_id=job.school_id, job_id=job.id, now=now),
             )
+    _finish(session, job, counts, succeeded=True)
+    session.commit()
+    return counts
+
+
+def _school_calendars(session: Session, client: ManageBacClient, job, worker_id: str) -> Counts:
+    years = session.scalars(select(AcademicYear).where(AcademicYear.school_id == job.school_id)).all()
+    counts = Counts()
+    now = utcnow()
+    stored = 0
+    assert_lease(session, job.id, worker_id)
+    for year in years:
+        path = f"school/programs/{year.program_code}/academic-years/{year.mb_id}/calendar"
+        try:
+            page = client.get_page(path)
+        except ContractError as exc:
+            if not str(exc).startswith("ManageBac returned 404"):
+                raise
+            counts.errors += 1
+            add_quality(
+                session,
+                school_id=job.school_id,
+                job_id=job.id,
+                dataset="school_calendars",
+                code="calendar_missing",
+                message=str(exc),
+                mb_id=year.mb_id,
+            )
+            _beat(session, job, worker_id)
+            continue
+        _store_pages(session, job, [page])
+        parsed = parse_school_calendar(page.payload)
+        counts.fetched += page.record_count or len(parsed["days"])
+        _bump_from(
+            counts,
+            upsert_school_calendar(
+                session,
+                parsed,
+                school_id=job.school_id,
+                program_code=year.program_code,
+                academic_year_mb_id=year.mb_id,
+                job_id=job.id,
+                now=now,
+            ),
+        )
+        stored += 1
+        _beat(session, job, worker_id)
+    if years and stored == 0:
+        raise ContractError("school calendar sync stored no calendars")
     _finish(session, job, counts, succeeded=True)
     session.commit()
     return counts
@@ -201,10 +270,10 @@ def _people(session, client, job, worker_id: str, *, path: str, collection: str,
             raise ContractError("incremental sync requires a completed full sync")
         previous = datetime.fromisoformat(checkpoint["upper_bound"])
         since = (previous - timedelta(hours=6)).isoformat()
-        pages = list(client.paginate(path, {"modified_since": since}, collection))
-        deleted_pages = list(client.paginate(path, {"deleted_since": since}, collection))
+        pages = _collect_pages(session, client, job, worker_id, path, {"modified_since": since}, collection)
+        deleted_pages = _collect_pages(session, client, job, worker_id, path, {"deleted_since": since}, collection)
     else:
-        pages = list(client.paginate(path, {}, collection))
+        pages = _collect_pages(session, client, job, worker_id, path, {}, collection)
     _store_pages(session, job, pages + deleted_pages)
     counts = Counts(fetched=sum(page.record_count for page in pages + deleted_pages))
     now = utcnow()
@@ -250,7 +319,7 @@ def _students(session, client, job, worker_id: str) -> Counts:
 
 
 def _year_groups(session, client, job, worker_id: str) -> Counts:
-    pages = list(client.paginate("year-groups", {}, "year_groups"))
+    pages = _collect_pages(session, client, job, worker_id, "year-groups", {}, "year_groups")
     _store_pages(session, job, pages)
     counts = Counts(fetched=sum(page.record_count for page in pages))
     now = utcnow()
@@ -277,13 +346,14 @@ def _year_groups(session, client, job, worker_id: str) -> Counts:
             add_quality(session, school_id=job.school_id, job_id=job.id, dataset="year_groups", code="advisors_unparsed", message=str(exc), mb_id=group_id)
             continue
         replace_advisors(session, school_id=job.school_id, year_group_mb_id=group_id, advisors=advisors, job_id=job.id, now=now)
+        _beat(session, job, worker_id)
     _finish(session, job, counts, succeeded=True)
     session.commit()
     return counts
 
 
 def _classes(session, client, job, worker_id: str) -> Counts:
-    pages = list(client.paginate("classes", {}, "classes"))
+    pages = _collect_pages(session, client, job, worker_id, "classes", {}, "classes")
     _store_pages(session, job, pages)
     counts = Counts(fetched=sum(page.record_count for page in pages))
     now = utcnow()
@@ -300,17 +370,34 @@ def _classes(session, client, job, worker_id: str) -> Counts:
 
 
 def _student_year_groups(session, client, job, worker_id: str) -> Counts:
-    groups = session.scalars(select(YearGroup).where(YearGroup.school_id == job.school_id)).all()
+    groups = session.scalars(
+        select(YearGroup).where(YearGroup.school_id == job.school_id).order_by(YearGroup.mb_id)
+    ).all()
     counts = Counts()
     memberships: list[tuple[str, list[str]]] = []
     for group in groups:
-        pages = list(client.paginate(f"year-groups/{group.mb_id}/students", {}, "students"))
+        # The year-group list already carries student_ids. Don't fetch the profile endpoint again.
+        if group.student_ids is not None:
+            ids = [str(item) for item in group.student_ids]
+            counts.fetched += len(ids)
+            memberships.append((group.mb_id, ids))
+            continue
+        add_quality(
+            session,
+            school_id=job.school_id,
+            job_id=job.id,
+            dataset="student_year_groups",
+            code="student_ids_missing",
+            message="Year group payload had no student_ids; membership was read from the students endpoint.",
+            mb_id=group.mb_id,
+        )
+        pages = _collect_pages(session, client, job, worker_id, f"year-groups/{group.mb_id}/students", {}, "students")
         _store_pages(session, job, pages)
         ids = []
         for page in pages:
-            counts.fetched += page.record_count
-            for student_id, _level in student_ids_from_membership(page.payload):
-                ids.append(student_id)
+            found = [student_id for student_id, _level in student_ids_from_membership(page.payload)]
+            counts.fetched += len(found)
+            ids.extend(found)
         memberships.append((group.mb_id, ids))
     now = utcnow()
     assert_lease(session, job.id, worker_id)
@@ -356,7 +443,7 @@ def _student_year_groups(session, client, job, worker_id: str) -> Counts:
     return counts
 
 
-def _listed(client: ManageBacClient, path: str, params: dict | None = None) -> list[Page]:
+def _listed(client: ManageBacClient, path: str, params: dict | None = None, heartbeat=None) -> list[Page]:
     """Follow meta.total_pages when present. A membership payload without meta is one page."""
     pages: list[Page] = []
     page_number = 1
@@ -364,6 +451,8 @@ def _listed(client: ManageBacClient, path: str, params: dict | None = None) -> l
     while page_number <= 10000:
         page = client.get_page(path, {**base, "page": page_number, "per_page": 100})
         pages.append(page)
+        if heartbeat is not None:
+            heartbeat()
         meta = page.payload.get("meta")
         if not isinstance(meta, dict):
             return pages
@@ -379,21 +468,27 @@ def _listed(client: ManageBacClient, path: str, params: dict | None = None) -> l
 
 
 def _student_classes(session, client, job, worker_id: str) -> Counts:
-    classes = session.scalars(select(ClassGroup).where(ClassGroup.school_id == job.school_id)).all()
+    classes = session.scalars(
+        select(ClassGroup).where(ClassGroup.school_id == job.school_id).order_by(ClassGroup.mb_id)
+    ).all()
+    scope_key = f"membership:{job.id}"
+    done = set(load_checkpoint(session, school_id=job.school_id, dataset="student_classes", scope_key=scope_key).get("done") or [])
     counts = Counts()
-    collected: list[tuple[str, list[tuple[str, str | None]]]] = []
+    now = utcnow()
     for klass in classes:
-        pages = _listed(client, f"classes/{klass.mb_id}/students")
+        if klass.mb_id in done:
+            continue
+        pages = _listed(
+            client,
+            f"classes/{klass.mb_id}/students",
+            heartbeat=lambda: _beat(session, job, worker_id),
+        )
         _store_pages(session, job, pages)
         members: list[tuple[str, str | None]] = []
         for page in pages:
             found = student_ids_from_membership(page.payload)
             counts.fetched += len(found)
             members.extend(found)
-        collected.append((klass.mb_id, members))
-    now = utcnow()
-    assert_lease(session, job.id, worker_id)
-    for class_id, members in collected:
         seen = {student_id for student_id, _level in members}
         for student_id, level in members:
             _bump_from(
@@ -402,7 +497,7 @@ def _student_classes(session, client, job, worker_id: str) -> Counts:
                     session,
                     school_id=job.school_id,
                     student_mb_id=student_id,
-                    class_mb_id=class_id,
+                    class_mb_id=klass.mb_id,
                     level=level,
                     member_status="active",
                     job_id=job.id,
@@ -412,7 +507,7 @@ def _student_classes(session, client, job, worker_id: str) -> Counts:
         existing = session.scalars(
             select(StudentClass).where(
                 StudentClass.school_id == job.school_id,
-                StudentClass.class_mb_id == class_id,
+                StudentClass.class_mb_id == klass.mb_id,
                 StudentClass.member_status == "active",
             )
         ).all()
@@ -422,13 +517,24 @@ def _student_classes(session, client, job, worker_id: str) -> Counts:
                     session,
                     school_id=job.school_id,
                     student_mb_id=row.student_mb_id,
-                    class_mb_id=class_id,
+                    class_mb_id=klass.mb_id,
                     level=row.level,
                     member_status="removed",
                     job_id=job.id,
                     now=now,
                 )
                 counts.archived += 1
+        done.add(klass.mb_id)
+        save_checkpoint(
+            session,
+            school_id=job.school_id,
+            dataset="student_classes",
+            scope_key=scope_key,
+            cursor={"done": sorted(done)},
+        )
+        assert_lease(session, job.id, worker_id)
+        job.counts = counts.as_dict()
+        session.commit()
     _finish(session, job, counts, succeeded=True)
     session.commit()
     return counts
@@ -505,6 +611,9 @@ def _date_span(job) -> list[date]:
 def _behavior_notes(session, client, job, worker_id: str) -> Counts:
     mode = job.scope.get("mode") or "full"
     checkpoint = load_checkpoint(session, school_id=job.school_id, dataset="behavior_notes", scope_key="incremental")
+    # A scheduled run after the first full sync follows the checkpoint instead of pulling every page again.
+    if mode != "incremental" and job.trigger == "schedule" and checkpoint.get("upper_bound"):
+        mode = "incremental"
     upper = utcnow()
     params: dict = {}
     if mode == "incremental":
@@ -512,7 +621,7 @@ def _behavior_notes(session, client, job, worker_id: str) -> Counts:
             raise ContractError("incremental sync requires a completed full sync")
         previous = datetime.fromisoformat(checkpoint["upper_bound"])
         params["modified_since"] = (previous - timedelta(hours=6)).isoformat()
-    pages = list(client.paginate("behavior/notes", params, "behavior_notes"))
+    pages = _collect_pages(session, client, job, worker_id, "behavior/notes", params, "behavior_notes")
     _store_pages(session, job, pages)
     counts = Counts(fetched=sum(page.record_count for page in pages))
     now = utcnow()
@@ -532,31 +641,90 @@ def _behavior_notes(session, client, job, worker_id: str) -> Counts:
     return counts
 
 
+@dataclass(frozen=True)
+class _AttendanceOwner:
+    mb_id: str
+    program_code: str | None
+
+
+_CLASS_FILTERS = "class_filters"
+_NO_MARKS_MIN_DAYS = 3
+
+
 def _attendance_class(session, client, job, worker_id: str) -> Counts:
+    rows = session.execute(
+        select(ClassGroup.mb_id, ClassGroup.program_code)
+        .where(ClassGroup.school_id == job.school_id)
+        .order_by(ClassGroup.mb_id)
+    ).all()
     return _attendance_by_owner(
         session,
         client,
         job,
         worker_id,
-        owners=session.scalars(select(ClassGroup.mb_id).where(ClassGroup.school_id == job.school_id)).all(),
-        path_for=lambda owner, day: f"classes/{owner}/attendance/date/{day.isoformat()}",
-        parse=lambda payload, owner, day: parse_class_attendance(payload, class_mb_id=str(owner), business_date=day),
+        owners=[_AttendanceOwner(mb_id=row.mb_id, program_code=row.program_code) for row in rows],
+        path_for=lambda owner, day: f"classes/{owner.mb_id}/attendance/date/{day.isoformat()}",
+        parse=lambda payload, owner, day: parse_class_attendance(payload, class_mb_id=owner.mb_id, business_date=day),
         dataset="attendance_class",
         accept_unconfigured=True,
     )
 
 
 def _attendance_homeroom(session, client, job, worker_id: str) -> Counts:
+    rows = session.execute(
+        select(YearGroup.mb_id, YearGroup.program_code)
+        .where(YearGroup.school_id == job.school_id)
+        .order_by(YearGroup.mb_id)
+    ).all()
     return _attendance_by_owner(
         session,
         client,
         job,
         worker_id,
-        owners=session.scalars(select(YearGroup.mb_id).where(YearGroup.school_id == job.school_id)).all(),
-        path_for=lambda owner, day: f"year-groups/{owner}/homeroom/attendance/date/{day.isoformat()}",
-        parse=lambda payload, owner, day: parse_homeroom_attendance(payload, year_group_mb_id=str(owner), business_date=day),
+        owners=[_AttendanceOwner(mb_id=row.mb_id, program_code=row.program_code) for row in rows],
+        path_for=lambda owner, day: f"year-groups/{owner.mb_id}/homeroom/attendance/date/{day.isoformat()}",
+        parse=lambda payload, owner, day: parse_homeroom_attendance(payload, year_group_mb_id=owner.mb_id, business_date=day),
         dataset="attendance_homeroom",
     )
+
+
+def _school_day_index(session, school_id: str) -> tuple[set[str], dict[str, set[date]]]:
+    programs = set(
+        session.scalars(select(SchoolCalendar.program_code).where(SchoolCalendar.school_id == school_id)).all()
+    )
+    days: dict[str, set[date]] = {}
+    rows = session.execute(
+        select(SchoolCalendarDay.program_code, SchoolCalendarDay.calendar_date).where(
+            SchoolCalendarDay.school_id == school_id
+        )
+    ).all()
+    for program, day in rows:
+        days.setdefault(program, set()).add(day)
+    return programs, days
+
+
+def _class_filters(session, school_id: str) -> tuple[set[str], set[str]]:
+    cursor = load_checkpoint(session, school_id=school_id, dataset="attendance_class", scope_key=_CLASS_FILTERS)
+    return set(cursor.get("unconfigured") or []), set(cursor.get("no_marks") or [])
+
+
+def _save_class_filters(session, school_id: str, unconfigured: set[str], no_marks: set[str]) -> None:
+    save_checkpoint(
+        session,
+        school_id=school_id,
+        dataset="attendance_class",
+        scope_key=_CLASS_FILTERS,
+        cursor={"unconfigured": sorted(unconfigured), "no_marks": sorted(no_marks)},
+    )
+
+
+def _remember(bucket: list[str], mb_id: str) -> None:
+    if mb_id not in bucket:
+        bucket.append(mb_id)
+
+
+def _hourly_attendance(job) -> bool:
+    return job.trigger == "schedule" and job.scope.get("date_from") == job.scope.get("date_to")
 
 
 def _attendance_by_owner(
@@ -565,7 +733,7 @@ def _attendance_by_owner(
     job,
     worker_id: str,
     *,
-    owners,
+    owners: list[_AttendanceOwner],
     path_for,
     parse,
     dataset: str,
@@ -575,35 +743,88 @@ def _attendance_by_owner(
     # Job id keeps a finished hourly window from skipping a later manual run of the same dates.
     scope_key = f"{job.id}:{job.scope.get('date_from')}:{job.scope.get('date_to')}"
     checkpoint = load_checkpoint(session, school_id=job.school_id, dataset=dataset, scope_key=scope_key)
-    resume = date.fromisoformat(checkpoint["next_date"]) if checkpoint.get("next_date") else days[0]
+    resumed = bool(checkpoint.get("next_date"))
+    resume = date.fromisoformat(checkpoint["next_date"]) if resumed else days[0]
+    programs, school_days = _school_day_index(session, job.school_id)
+    unconfigured: set[str] = set()
+    no_marks: set[str] = set()
+    if accept_unconfigured:
+        unconfigured, no_marks = _class_filters(session, job.school_id)
+    hourly = _hourly_attendance(job)
     counts = Counts()
-    settings = get_settings()
+    requested: set[str] = set()
+    marked: set[str] = set()
+    noted_programs: set[str] = set()
     for day in days:
         if day < resume:
             continue
         drafts = []
         for owner in owners:
+            program = owner.program_code or ""
+            if program not in programs:
+                if program not in noted_programs:
+                    noted_programs.add(program)
+                    add_quality(
+                        session,
+                        school_id=job.school_id,
+                        job_id=job.id,
+                        dataset=dataset,
+                        code="calendar_missing",
+                        message=f"No school calendar for program {program or '(blank)'}; those dates were not requested.",
+                        mb_id=owner.mb_id,
+                    )
+                continue
+            if day not in school_days.get(program, set()):
+                continue
+            if accept_unconfigured and owner.mb_id in unconfigured:
+                _remember(counts.skipped_classes, owner.mb_id)
+                continue
+            if accept_unconfigured and hourly and owner.mb_id in no_marks:
+                _remember(counts.skipped_empty, owner.mb_id)
+                continue
             try:
                 page = client.get_page(path_for(owner, day), accept_unconfigured_attendance=accept_unconfigured)
             except AttendanceNotConfigured:
-                owner_id = str(owner)
-                if owner_id not in counts.skipped_classes:
-                    counts.skipped_classes.append(owner_id)
-                    logger.info("class %s attendance is not configured; skipping", owner_id)
-                extend_lease(session, job.id, worker_id, settings.worker_lease_seconds)
+                unconfigured.add(owner.mb_id)
+                _remember(counts.skipped_classes, owner.mb_id)
+                _save_class_filters(session, job.school_id, unconfigured, no_marks)
+                logger.info("class %s attendance is not configured; skipping", owner.mb_id)
+                _beat(session, job, worker_id)
                 continue
+            requested.add(owner.mb_id)
+            parsed = parse(page.payload, owner, day)
+            if parsed:
+                marked.add(owner.mb_id)
             _store_pages(session, job, [page])
-            extend_lease(session, job.id, worker_id, settings.worker_lease_seconds)
-            drafts.extend(parse(page.payload, owner, day))
+            _beat(session, job, worker_id)
+            drafts.extend(parsed)
         assert_lease(session, job.id, worker_id)
         for draft in drafts:
             _bump_from(counts, apply_attendance(session, draft, school_id=job.school_id, job_id=job.id, now=utcnow()))
             counts.fetched += 1
         mark_coverage(session, school_id=job.school_id, dataset=dataset, window_date=day, complete=True, job_id=job.id)
         next_day = day + timedelta(days=1)
-        save_checkpoint(session, school_id=job.school_id, dataset=dataset, scope_key=scope_key, cursor={"next_date": next_day.isoformat()})
+        save_checkpoint(
+            session,
+            school_id=job.school_id,
+            dataset=dataset,
+            scope_key=scope_key,
+            cursor={"next_date": next_day.isoformat()},
+        )
         job.counts = counts.as_dict()
         session.commit()
+    if accept_unconfigured and not hourly and not resumed:
+        for owner in owners:
+            if owner.mb_id in unconfigured or owner.mb_id not in requested:
+                continue
+            span = sum(1 for day in days if day in school_days.get(owner.program_code or "", set()))
+            if span < _NO_MARKS_MIN_DAYS:
+                continue
+            if owner.mb_id in marked:
+                no_marks.discard(owner.mb_id)
+            else:
+                no_marks.add(owner.mb_id)
+        _save_class_filters(session, job.school_id, unconfigured, no_marks)
     _finish(session, job, counts, succeeded=True, coverage_from=days[0], coverage_to=days[-1])
     session.commit()
     return counts
@@ -670,6 +891,7 @@ def _record_count(session: Session, dataset: str, school_id: str) -> int | None:
         "student_classes": StudentClass,
         "teacher_classes": TeacherClass,
         "behavior_notes": BehaviorNote,
+        "school_calendars": SchoolCalendarDay,
     }.get(dataset)
     if model is None:
         return None

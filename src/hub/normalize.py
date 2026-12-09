@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -16,13 +17,42 @@ ATTENDANCE_STATUS = {
     "p": "present",
     "absent": "absent",
     "a": "absent",
+    "am absent": "absent",
     "late": "late",
     "l": "late",
     "tardy": "late",
     "excused": "excused",
     "early leave": "early_leave",
+    "sick leave": "excused",
     "sick leave(excused)": "excused",
+    "sick leave (excused)": "excused",
+    "casual leave (excused)": "excused",
+    "casual leave(excused)": "excused",
+    "fieldtrip": "field_trip",
+    "field trip": "field_trip",
 }
+
+# Identity fields the core tables do not use. Drop them before a raw page is stored.
+STUDENT_PRIVATE_FIELDS = frozenset(
+    {
+        "gender",
+        "birthday",
+        "phone_number",
+        "mobile_phone_number",
+        "national_id",
+        "street_address",
+        "street_address_ii",
+        "city",
+        "state",
+        "zipcode",
+        "country",
+        "photo_url",
+        "parent_ids",
+        "nationalities",
+        "languages",
+    }
+)
+NOTE_PRIVATE_FIELDS = frozenset({"preferred_name"})
 
 
 class ShapeError(ValueError):
@@ -115,6 +145,52 @@ def standardize_attendance(source: Any) -> str:
     if not isinstance(source, str) or not source.strip():
         return "unknown"
     return ATTENDANCE_STATUS.get(source.strip().lower(), "unknown")
+
+
+def attendance_status_text(source: Any) -> str | None:
+    """Blank or missing status means the roll was not taken. Callers should not store a row."""
+    if not isinstance(source, str) or not source.strip():
+        return None
+    return source.strip()
+
+
+def redact_stored_payload(endpoint: str, payload: dict, body_text: str) -> tuple[dict, str]:
+    """Return the payload and body to keep. Unchanged pages keep their original bytes."""
+    path = endpoint.split("?", 1)[0]
+    fields: frozenset[str] = frozenset()
+    if path.endswith("/behavior/notes"):
+        fields = NOTE_PRIVATE_FIELDS
+    elif path.endswith("/students") and "/classes/" not in path:
+        fields = STUDENT_PRIVATE_FIELDS
+    if not fields:
+        return payload, body_text
+    cleaned, removed = _strip_fields(payload, fields)
+    if not removed or not isinstance(cleaned, dict):
+        return payload, body_text
+    return cleaned, json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False)
+
+
+def _strip_fields(value: Any, fields: frozenset[str]) -> tuple[Any, bool]:
+    if isinstance(value, dict):
+        removed = False
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in fields:
+                removed = True
+                continue
+            child, child_removed = _strip_fields(item, fields)
+            removed = removed or child_removed
+            cleaned[key] = child
+        return cleaned, removed
+    if isinstance(value, list):
+        removed = False
+        cleaned_list = []
+        for item in value:
+            child, child_removed = _strip_fields(item, fields)
+            removed = removed or child_removed
+            cleaned_list.append(child)
+        return cleaned_list, removed
+    return value, False
 
 
 def category_name(value: Any) -> str | None:
@@ -312,7 +388,9 @@ def parse_class_attendance(payload: dict, *, class_mb_id: str, business_date: da
         for period, info in attendance.items():
             if not isinstance(info, dict):
                 raise ShapeError("period attendance must be an object")
-            source = info.get("status") if "status" in info else None
+            source = attendance_status_text(info.get("status") if "status" in info else None)
+            if source is None:
+                continue
             drafts.append(
                 AttendanceDraft(
                     attendance_type="class",
@@ -342,7 +420,9 @@ def parse_homeroom_attendance(payload: dict, *, year_group_mb_id: str, business_
         if not isinstance(student, dict) or "id" not in student:
             raise ShapeError("homeroom student missing id")
         info = _homeroom_info(student)
-        source = info.get("status") if "status" in info else None
+        source = attendance_status_text(info.get("status") if "status" in info else None)
+        if source is None:
+            continue
         drafts.append(
             AttendanceDraft(
                 attendance_type="homeroom",
@@ -404,6 +484,55 @@ def _homeroom_info(student: dict) -> dict:
     if isinstance(attendance, dict) and any(key in attendance for key in ("status", "note", "category")):
         return attendance
     return student
+
+
+def parse_school_calendar(payload: dict) -> dict:
+    """School days are the dates listed in dates[]. Nothing else is added."""
+    if not isinstance(payload, dict) or "dates" not in payload:
+        raise ShapeError("calendar response missing dates")
+    raw_dates = payload.get("dates")
+    if not isinstance(raw_dates, list):
+        raise ShapeError("calendar dates must be a list")
+    days: dict[date, str | None] = {}
+    for item in raw_dates:
+        if not isinstance(item, dict) or "date" not in item:
+            raise ShapeError("calendar date entry missing date")
+        parsed = parse_date(item.get("date"))
+        if parsed is None:
+            raise ShapeError("calendar date is not a date")
+        rotation = item.get("rotation_day")
+        days[parsed] = None if rotation is None else str(rotation)
+    days_off = payload.get("days_off")
+    if days_off is not None and not isinstance(days_off, list):
+        raise ShapeError("days_off must be a list")
+    return {
+        "start_date": parse_date(payload.get("start_date")),
+        "end_date": parse_date(payload.get("end_date")),
+        "calendar_type": payload.get("calendar_type") if isinstance(payload.get("calendar_type"), str) else None,
+        "rotation_cycle": _optional_int(payload.get("rotation_cycle")),
+        "ignore_holidays": _optional_bool(payload.get("ignore_holidays")),
+        "days_off": days_off,
+        "days": [{"date": day, "rotation_day": rotation} for day, rotation in sorted(days.items())],
+    }
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ShapeError("rotation_cycle must be an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ShapeError("rotation_cycle must be an integer") from exc
+
+
+def _optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value in (0, 1):
+        return bool(value)
+    return None
 
 
 def advisor_rows(payload: dict) -> list[tuple[str, str]]:

@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,24 +7,33 @@ from sqlalchemy import func, select, text
 
 from hub.catalog import DATASETS
 from hub.config import get_settings
-from hub.connector import AttendanceNotConfigured, ContractError, ManageBacClient, TransientError
+from hub.connector import AttendanceNotConfigured, ContractError, ManageBacClient, Page, TransientError
 from hub.fixtures import demo_attendance_date, resolve_fixture
 from hub.db import session_for
 from hub.jobs import enqueue_job
 from hub.models import (
+    AcademicYear,
     ApiResponse,
     AttendanceRecord,
     AttendanceRevision,
     BehaviorNote,
     ClassGroup,
+    QualityIssue,
     RelationshipObservation,
+    SchoolCalendar,
+    SchoolCalendarDay,
     Student,
     StudentClass,
+    StudentYearGroup,
     SyncAttempt,
+    SyncCheckpoint,
     SyncJob,
     TeacherClass,
+    Term,
+    YearGroup,
     YearGroupAdvisor,
 )
+from hub.publish import save_raw
 from hub.worker import run_once
 from hub.scheduler import tick
 from hub.seed import drain
@@ -102,6 +111,10 @@ def test_fixture_sync_publishes_people_and_attendance(synced):
         assert ("99", "homeroom") in advisor_pairs
         assert {("98", "EE"), ("98", "TOK")} <= advisor_pairs
         assert session.scalar(select(func.count()).select_from(TeacherClass).where(TeacherClass.teacher_mb_id == "99")) == 0
+        assert session.scalar(select(func.count()).select_from(RelationshipObservation)) == 0
+        assert session.scalar(
+            select(func.count()).select_from(StudentYearGroup).where(StudentYearGroup.member_status == "active")
+        ) == 3
         homeroom = session.scalars(
             select(AttendanceRecord).where(
                 AttendanceRecord.attendance_type == "homeroom",
@@ -143,6 +156,7 @@ def test_second_sync_does_not_duplicate_history(synced):
     session = session_for("sync")
     try:
         before = session.scalar(select(func.count()).select_from(RelationshipObservation))
+        before_raw = session.scalar(select(func.count()).select_from(ApiResponse))
         job = enqueue_job(session, dataset="student_classes", trigger="manual", idempotency_key="again-student-classes", scope={"mode": "full"})
         session.commit()
         job_id = job.id
@@ -151,7 +165,9 @@ def test_second_sync_does_not_duplicate_history(synced):
     drain()
     session = session_for("sync")
     try:
+        assert before == 0
         assert session.scalar(select(func.count()).select_from(RelationshipObservation)) == before
+        assert session.scalar(select(func.count()).select_from(ApiResponse)) == before_raw
         assert session.get(SyncJob, job_id).status == "succeeded"
     finally:
         session.close()
@@ -225,6 +241,31 @@ def _present_body() -> str:
     return json.dumps({"students": [{"id": 1, "attendance": {"1": {"status": "Present", "note": "kept"}}}]})
 
 
+def _clear_class_filters(session=None) -> None:
+    own = session is None
+    if session is None:
+        session = session_for("sync")
+    session.execute(text("DELETE FROM hub_ops.sync_checkpoints WHERE scope_key = 'class_filters'"))
+    if own:
+        session.commit()
+        session.close()
+
+
+def _release_jobs() -> None:
+    session = session_for("sync")
+    try:
+        session.execute(
+            text(
+                "UPDATE hub_ops.sync_jobs SET status = 'succeeded', locked_by = NULL, "
+                "lease_expires_at = NULL, run_after = NULL "
+                "WHERE status IN ('queued', 'running', 'retry_wait')"
+            )
+        )
+        session.commit()
+    finally:
+        session.close()
+
+
 def _enqueue_dates(dataset: str, start: str, end: str, key: str):
     session = session_for("sync")
     try:
@@ -293,7 +334,7 @@ def test_class_attendance_skips_unconfigured_classes_and_commits_the_rest(synced
             return 200, _present_body()
         return 200, json.dumps(resolve_fixture(path, _params))
 
-    job_id = _enqueue_dates("attendance_class", "2026-01-15", "2026-01-16", "attendance-skip-unconfigured")
+    job_id = _enqueue_dates("attendance_class", "2026-12-02", "2026-12-03", "attendance-skip-unconfigured")
     client = _run_with(job_id, resolver, "skip-unconfigured")
     session = session_for("sync")
     try:
@@ -301,8 +342,8 @@ def test_class_attendance_skips_unconfigured_classes_and_commits_the_rest(synced
         skipped = state["skipped"]
         assert skipped in owners
         paths = _class_date_calls(client.calls)
-        assert len(paths) == len(owners) * 2
-        assert [_class_id(path) for path in paths].count(skipped) == 2
+        assert len(paths) == len(owners) * 2 - 1
+        assert [_class_id(path) for path in paths].count(skipped) == 1
         job = session.get(SyncJob, job_id)
         assert job.status == "succeeded"
         assert job.counts["skipped_classes"] == [skipped]
@@ -318,11 +359,23 @@ def test_class_attendance_skips_unconfigured_classes_and_commits_the_rest(synced
         ).all()
         assert rows
         assert {row.class_mb_id for row in rows} == set(owners) - {skipped}
-        assert {row.business_date for row in rows} == {date(2026, 1, 15), date(2026, 1, 16)}
+        assert {row.business_date for row in rows} == {date(2026, 12, 2), date(2026, 12, 3)}
         assert all(row.note == "kept" for row in rows)
         raw = session.scalars(select(ApiResponse).where(ApiResponse.job_id == job_id)).all()
         assert raw
         assert all(f"/classes/{skipped}/" not in row.endpoint for row in raw)
+    finally:
+        session.close()
+    again = _enqueue_dates("attendance_class", "2026-12-02", "2026-12-03", "attendance-skip-remembered")
+    remembered = _run_with(again, resolver, "skip-remembered")
+    session = session_for("sync")
+    try:
+        remembered_paths = _class_date_calls(remembered.calls)
+        assert skipped not in {_class_id(path) for path in remembered_paths}
+        assert remembered_paths
+        assert session.get(SyncJob, again).status == "succeeded"
+        _clear_class_filters(session)
+        session.commit()
     finally:
         session.close()
 
@@ -333,7 +386,7 @@ def test_class_attendance_other_400_fails_without_requesting_the_next_class(sync
             return 400, json.dumps({"error": "Attendance is not configured."})
         return 200, json.dumps(resolve_fixture(path, params))
 
-    job_id = _enqueue_dates("attendance_class", "2026-02-02", "2026-02-02", "attendance-other-400")
+    job_id = _enqueue_dates("attendance_class", "2026-12-04", "2026-12-04", "attendance-other-400")
     client = _run_with(job_id, resolver, "other-400")
     session = session_for("sync")
     try:
@@ -359,7 +412,8 @@ def test_class_attendance_stops_the_job_when_a_later_400_is_not_unconfigured(syn
             return 400, json.dumps({"error": "Something else"})
         return 200, json.dumps(resolve_fixture(path, params))
 
-    job_id = _enqueue_dates("attendance_class", "2026-02-03", "2026-02-03", "attendance-skip-then-400")
+    _clear_class_filters()
+    job_id = _enqueue_dates("attendance_class", "2026-12-07", "2026-12-07", "attendance-skip-then-400")
     client = _run_with(job_id, resolver, "skip-then-400")
     session = session_for("sync")
     try:
@@ -371,6 +425,8 @@ def test_class_attendance_stops_the_job_when_a_later_400_is_not_unconfigured(syn
         assert job.error_code == "contract"
         assert "skipped_classes" not in (job.counts or {})
         assert session.scalar(select(func.count()).select_from(AttendanceRecord).where(AttendanceRecord.sync_job_id == job_id)) == 0
+        _clear_class_filters(session)
+        session.commit()
     finally:
         session.close()
 
@@ -381,7 +437,7 @@ def test_class_attendance_5xx_fails_the_job_even_with_the_unconfigured_message(s
             return 500, json.dumps({"error": UNCONFIGURED})
         return 200, json.dumps(resolve_fixture(path, params))
 
-    job_id = _enqueue_dates("attendance_class", "2026-02-04", "2026-02-04", "attendance-5xx")
+    job_id = _enqueue_dates("attendance_class", "2026-12-08", "2026-12-08", "attendance-5xx")
     client = _run_with(job_id, resolver, "class-5xx")
     session = session_for("sync")
     try:
@@ -404,7 +460,7 @@ def test_homeroom_attendance_still_fails_when_attendance_is_not_configured(synce
             return 400, json.dumps({"error": UNCONFIGURED})
         return 200, json.dumps(resolve_fixture(path, params))
 
-    job_id = _enqueue_dates("attendance_homeroom", "2026-02-05", "2026-02-05", "homeroom-unconfigured")
+    job_id = _enqueue_dates("attendance_homeroom", "2026-12-10", "2026-12-10", "homeroom-unconfigured")
     client = _run_with(job_id, resolver, "homeroom-unconfigured")
     session = session_for("sync")
     try:
@@ -796,3 +852,448 @@ def test_quota_blocks_the_second_wave(synced):
     blocked = client.get("/api/v1/students", headers=headers)
     assert blocked.status_code == 429
     assert blocked.json()["error"]["code"] == "QUOTA_EXCEEDED"
+
+
+def _fixture_resolver(extra=None):
+    def resolver(path, params):
+        if extra is not None:
+            handled = extra(path, params)
+            if handled is not None:
+                return handled
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    return resolver
+
+
+def test_school_calendar_defines_attendance_days(synced):
+    session = session_for("sync")
+    try:
+        calendar = session.scalars(select(SchoolCalendar).where(SchoolCalendar.program_code == "diploma")).one()
+        assert calendar.academic_year_mb_id == "100"
+        assert calendar.start_date == date(2026, 8, 15)
+        assert calendar.end_date == date(2027, 6, 20)
+        assert calendar.calendar_type == "rotation"
+        assert calendar.rotation_cycle == 5
+        assert calendar.ignore_holidays is False
+        assert calendar.days_off == ["2026-12-25"]
+        opening = date(2026, 8, 15)
+        holiday = date(2026, 12, 25)
+        stored = set(
+            session.scalars(
+                select(SchoolCalendarDay.calendar_date).where(SchoolCalendarDay.program_code == "diploma")
+            ).all()
+        )
+        term = session.scalars(select(Term).where(Term.mb_id == "201")).one()
+        assert term.starts_on == opening
+        if opening != demo_attendance_date():
+            assert opening not in stored
+        if holiday != demo_attendance_date():
+            assert holiday not in stored
+        monday = session.scalars(
+            select(SchoolCalendarDay).where(
+                SchoolCalendarDay.program_code == "diploma",
+                SchoolCalendarDay.calendar_date == date(2026, 8, 17),
+            )
+        ).one()
+        assert monday.rotation_day
+        assert date(2026, 12, 5) not in stored
+        assert date(2026, 12, 4) in stored
+    finally:
+        session.close()
+
+    _release_jobs()
+    _clear_class_filters()
+    weekend = _enqueue_dates("attendance_class", "2026-12-05", "2026-12-06", "attendance-weekend")
+    weekend_client = _run_with(weekend, _fixture_resolver(), "weekend-class")
+    assert _class_date_calls(weekend_client.calls) == []
+    homeroom = _enqueue_dates("attendance_homeroom", "2026-12-05", "2026-12-06", "homeroom-weekend")
+    homeroom_client = _run_with(homeroom, _fixture_resolver(), "weekend-homeroom")
+    assert [path for path, _params in homeroom_client.calls if "/homeroom/attendance/date/" in path] == []
+
+    session = session_for("sync")
+    try:
+        year = AcademicYear(
+            school_id="school",
+            program_code="ibpyp",
+            mb_id="777",
+            name="PYP",
+            starts_on=date(2026, 8, 1),
+            ends_on=date(2027, 6, 30),
+            active=True,
+            ingested_at=datetime.now(timezone.utc),
+            last_seen_at=datetime.now(timezone.utc),
+            normalized_updated_at=datetime.now(timezone.utc),
+            sync_job_id=weekend,
+        )
+        session.add(year)
+        klass = session.scalars(select(ClassGroup).where(ClassGroup.mb_id == "802")).one()
+        original_program = klass.program_code
+        klass.program_code = "ibpyp"
+        session.commit()
+    finally:
+        session.close()
+
+    def ibpyp_calendar(path, _params):
+        if "/programs/ibpyp/" in path and path.endswith("/calendar"):
+            return 200, json.dumps(
+                {
+                    "start_date": "2026-08-01",
+                    "end_date": "2027-06-30",
+                    "calendar_type": "rotation",
+                    "rotation_cycle": 1,
+                    "ignore_holidays": False,
+                    "days_off": [],
+                    "dates": [{"date": "2026-12-05", "rotation_day": "A"}],
+                }
+            )
+        return None
+
+    try:
+        session = session_for("sync")
+        try:
+            job = enqueue_job(
+                session,
+                dataset="school_calendars",
+                trigger="manual",
+                idempotency_key="calendar-ibpyp",
+                scope={"mode": "full"},
+            )
+            session.commit()
+            cal_job = job.id
+        finally:
+            session.close()
+        _run_with(cal_job, _fixture_resolver(ibpyp_calendar), "calendar-ibpyp")
+        session = session_for("sync")
+        try:
+            ibpyp_days = set(
+                session.scalars(
+                    select(SchoolCalendarDay.calendar_date).where(SchoolCalendarDay.program_code == "ibpyp")
+                ).all()
+            )
+            assert ibpyp_days == {date(2026, 12, 5)}
+            row = session.scalars(
+                select(SchoolCalendarDay).where(SchoolCalendarDay.program_code == "ibpyp")
+            ).one()
+            assert row.rotation_day == "A"
+        finally:
+            session.close()
+
+        saturday = _enqueue_dates("attendance_class", "2026-12-05", "2026-12-05", "attendance-ibpyp-saturday")
+        saturday_client = _run_with(saturday, _fixture_resolver(), "ibpyp-saturday")
+        assert {_class_id(path) for path in _class_date_calls(saturday_client.calls)} == {"802"}
+
+        friday = _enqueue_dates("attendance_class", "2026-12-04", "2026-12-04", "attendance-diploma-friday")
+        friday_client = _run_with(friday, _fixture_resolver(), "diploma-friday")
+        assert {_class_id(path) for path in _class_date_calls(friday_client.calls)} == {"801"}
+    finally:
+        session = session_for("sync")
+        try:
+            klass = session.scalars(select(ClassGroup).where(ClassGroup.mb_id == "802")).one()
+            klass.program_code = original_program
+            session.execute(text("DELETE FROM hub_core.school_calendar_days WHERE program_code = 'ibpyp'"))
+            session.execute(text("DELETE FROM hub_core.school_calendars WHERE program_code = 'ibpyp'"))
+            session.execute(text("DELETE FROM hub_core.academic_years WHERE mb_id = '777'"))
+            session.commit()
+        finally:
+            session.close()
+
+
+def test_empty_attendance_is_not_stored_and_known_statuses_map(synced):
+    def resolver(path, params):
+        if "/homeroom/attendance/date/" in path:
+            return 200, json.dumps(
+                {
+                    "students": [
+                        {"id": 1, "attendance": {"status": "", "note": "not called"}},
+                        {"id": 2, "attendance": {"status": "Fieldtrip", "category": {"status": 12}, "note": "museum"}},
+                        {"id": 3, "attendance": {"status": "AM Absent"}},
+                    ]
+                }
+            )
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _release_jobs()
+    job_id = _enqueue_dates("attendance_homeroom", "2026-12-11", "2026-12-11", "homeroom-blank-and-mapped")
+    _run_with(job_id, resolver, "homeroom-mapped")
+    session = session_for("sync")
+    try:
+        rows = session.scalars(
+            select(AttendanceRecord).where(
+                AttendanceRecord.sync_job_id == job_id,
+                AttendanceRecord.attendance_type == "homeroom",
+            )
+        ).all()
+        assert {(row.student_mb_id, row.source_status, row.standard_status, row.category) for row in rows} == {
+            ("2", "Fieldtrip", "field_trip", None),
+            ("3", "AM Absent", "absent", None),
+        }
+        unknown = session.scalar(
+            select(func.count()).select_from(QualityIssue).where(
+                QualityIssue.job_id == job_id,
+                QualityIssue.code == "unknown_status",
+            )
+        )
+        assert unknown == 0
+    finally:
+        session.close()
+
+
+def test_class_with_no_marks_is_skipped_on_the_next_hourly_run(synced):
+    def resolver(path, params):
+        if "/classes/" in path and "/attendance/date/" in path:
+            if _class_id(path) == "802":
+                return 200, json.dumps({"students": [{"id": 1, "attendance": {}}]})
+            return 200, _present_body()
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _release_jobs()
+    _clear_class_filters()
+    job_id = _enqueue_dates("attendance_class", "2026-12-02", "2026-12-04", "attendance-learn-empty")
+    _run_with(job_id, resolver, "learn-empty")
+    session = session_for("sync")
+    try:
+        cursor = session.scalars(
+            select(SyncCheckpoint).where(
+                SyncCheckpoint.dataset == "attendance_class",
+                SyncCheckpoint.scope_key == "class_filters",
+            )
+        ).one()
+        assert cursor.cursor["no_marks"] == ["802"]
+        job = enqueue_job(
+            session,
+            dataset="attendance_class",
+            trigger="schedule",
+            idempotency_key="attendance-hourly-skip-empty",
+            scope={"mode": "full", "date_from": "2026-12-04", "date_to": "2026-12-04"},
+        )
+        session.commit()
+        hourly_id = job.id
+    finally:
+        session.close()
+    client = _run_with(hourly_id, resolver, "hourly-skip-empty")
+    assert {_class_id(path) for path in _class_date_calls(client.calls)} == {"801"}
+    _clear_class_filters()
+
+
+def test_student_class_sync_resumes_after_the_last_committed_class(synced):
+    state = {"failed": False}
+
+    def resolver(path, params):
+        if path.endswith("/classes/802/students") and not state["failed"]:
+            state["failed"] = True
+            return 500, "{}"
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _release_jobs()
+    session = session_for("sync")
+    try:
+        job = enqueue_job(
+            session,
+            dataset="student_classes",
+            trigger="manual",
+            idempotency_key="student-classes-resume",
+            scope={"mode": "full"},
+        )
+        session.commit()
+        job_id = job.id
+    finally:
+        session.close()
+    first = _run_with(job_id, resolver, "classes-resume-1")
+    assert any(path.endswith("classes/801/students") for path, _params in first.calls)
+    assert any(path.endswith("classes/802/students") for path, _params in first.calls)
+    session = session_for("sync")
+    try:
+        job = session.get(SyncJob, job_id)
+        assert job.status == "retry_wait"
+        job.run_after = datetime.now(timezone.utc) - timedelta(seconds=5)
+        session.commit()
+    finally:
+        session.close()
+    second = _run_with(job_id, _fixture_resolver(), "classes-resume-2")
+    assert not any(path.endswith("classes/801/students") for path, _params in second.calls)
+    assert any(path.endswith("classes/802/students") for path, _params in second.calls)
+    session = session_for("sync")
+    try:
+        assert session.get(SyncJob, job_id).status == "succeeded"
+    finally:
+        session.close()
+
+
+def test_membership_changes_are_the_only_relationship_observations(synced):
+    _release_jobs()
+    session = session_for("sync")
+    try:
+        before = session.scalar(select(func.count()).select_from(RelationshipObservation))
+        job = enqueue_job(
+            session,
+            dataset="student_classes",
+            trigger="manual",
+            idempotency_key="student-classes-drop-member",
+            scope={"mode": "full"},
+        )
+        session.commit()
+        job_id = job.id
+    finally:
+        session.close()
+
+    def resolver(path, params):
+        if path.endswith("/classes/801/students"):
+            return 200, json.dumps(
+                {"student_ids": [1], "memberships": [{"student_id": 1, "level": "SL"}]}
+            )
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _run_with(job_id, resolver, "drop-member")
+    session = session_for("sync")
+    try:
+        assert session.scalar(select(func.count()).select_from(RelationshipObservation)) == before + 1
+        removed = session.scalars(
+            select(StudentClass).where(StudentClass.class_mb_id == "801", StudentClass.student_mb_id == "2")
+        ).one()
+        assert removed.member_status == "removed"
+        observation = session.scalars(select(RelationshipObservation)).one()
+        assert observation.relation_type == "student_class"
+        assert observation.student_mb_id == "2"
+        assert observation.member_status == "removed"
+        assert observation.observed_to is None
+    finally:
+        session.close()
+    _release_jobs()
+    session = session_for("sync")
+    try:
+        restore = enqueue_job(
+            session,
+            dataset="student_classes",
+            trigger="manual",
+            idempotency_key="student-classes-restore-member",
+            scope={"mode": "full"},
+        )
+        session.commit()
+        restore_id = restore.id
+    finally:
+        session.close()
+    _run_with(restore_id, _fixture_resolver(), "restore-member")
+    session = session_for("sync")
+    try:
+        restored = session.scalars(
+            select(StudentClass).where(StudentClass.class_mb_id == "801", StudentClass.student_mb_id == "2")
+        ).one()
+        assert restored.member_status == "active"
+    finally:
+        session.close()
+
+
+def test_year_group_membership_uses_student_ids_from_the_list(synced):
+    calls = []
+
+    def resolver(path, params):
+        if "/year-groups/" in path and path.endswith("/students"):
+            calls.append(path)
+            return 500, "{}"
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _release_jobs()
+    session = session_for("sync")
+    try:
+        group = session.scalars(select(YearGroup).where(YearGroup.mb_id == "501")).one()
+        assert group.student_ids == ["1", "2", "3"]
+        job = enqueue_job(
+            session,
+            dataset="student_year_groups",
+            trigger="manual",
+            idempotency_key="year-groups-from-ids",
+            scope={"mode": "full"},
+        )
+        session.commit()
+        job_id = job.id
+    finally:
+        session.close()
+    _run_with(job_id, resolver, "year-group-ids")
+    assert calls == []
+    session = session_for("sync")
+    try:
+        assert session.get(SyncJob, job_id).status == "succeeded"
+        assert session.scalar(
+            select(func.count()).select_from(StudentYearGroup).where(StudentYearGroup.member_status == "active")
+        ) == 3
+    finally:
+        session.close()
+
+
+def test_scheduled_behavior_notes_follow_the_checkpoint(synced):
+    seen = {}
+
+    def resolver(path, params):
+        if path.endswith("/behavior/notes"):
+            seen["params"] = dict(params)
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _release_jobs()
+    session = session_for("sync")
+    try:
+        job = enqueue_job(
+            session,
+            dataset="behavior_notes",
+            trigger="schedule",
+            idempotency_key="behavior-notes-incremental",
+            scope={"mode": "full"},
+        )
+        session.commit()
+        job_id = job.id
+    finally:
+        session.close()
+    _run_with(job_id, resolver, "notes-incremental")
+    assert "modified_since" in seen["params"]
+    session = session_for("sync")
+    try:
+        assert session.get(SyncJob, job_id).status == "succeeded"
+    finally:
+        session.close()
+
+
+def test_raw_pages_drop_unused_identity_fields_and_skip_a_repeat(synced):
+    payload = {
+        "students": [
+            {
+                "id": 1,
+                "first_name": "Ada",
+                "other_name": "keep-me-token",
+                "national_id": "NID-SECRET",
+                "gender": "F",
+                "birthday": "2010-01-02",
+                "phone_number": "555",
+                "street_address": "1 Secret Road",
+                "photo_url": "https://example.test/secret.jpg",
+            }
+        ],
+        "meta": {"current_page": 1, "total_pages": 1},
+    }
+    body = json.dumps(payload)
+    page = Page("/v2p3/students", {"page": 1, "per_page": 100}, 200, body, payload, 1)
+    session = session_for("sync")
+    try:
+        save_raw(session, school_id="school", job_id=session.scalars(select(SyncJob.id)).first(), page=page)
+        save_raw(session, school_id="school", job_id=session.scalars(select(SyncJob.id)).first(), page=page)
+        stored = session.scalars(select(ApiResponse).where(ApiResponse.endpoint == "/v2p3/students")).all()
+        matches = [row for row in stored if "keep-me-token" in row.body]
+        assert len(matches) == 1
+        assert "NID-SECRET" not in matches[0].body
+        assert "national_id" not in matches[0].body
+        assert "1 Secret Road" not in matches[0].body
+        assert "photo_url" not in matches[0].body
+        note = {
+            "behavior_notes": [
+                {"id": 1, "student_id": "S001", "notes": "Kept", "preferred_name": "SECRET-NAME"}
+            ],
+            "meta": {"current_page": 1, "total_pages": 1, "next_page": None},
+        }
+        note_body = json.dumps(note)
+        note_page = Page("/v2p3/behavior/notes", {"page": 1}, 200, note_body, note, 1)
+        save_raw(session, school_id="school", job_id=matches[0].job_id, page=note_page)
+        saved = session.scalars(
+            select(ApiResponse).where(ApiResponse.endpoint == "/v2p3/behavior/notes", ApiResponse.body.contains("Kept"))
+        ).all()
+        assert saved
+        assert all("SECRET-NAME" not in row.body and "preferred_name" not in row.body for row in saved)
+    finally:
+        session.close()

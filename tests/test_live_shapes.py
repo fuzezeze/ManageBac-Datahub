@@ -1,12 +1,18 @@
+import json
 from datetime import date
 
+from hub.connector import ManageBacClient, count_payload_records
+from hub.fixtures import resolve_fixture
 from hub.normalize import (
     advisor_rows,
     category_name,
     derive_person_status,
     iter_subjects,
     parse_behavior_notes,
+    parse_class_attendance,
     parse_homeroom_attendance,
+    parse_school_calendar,
+    redact_stored_payload,
     standardize_attendance,
     student_ids_from_membership,
 )
@@ -56,6 +62,10 @@ def test_exit_dates_set_status_without_replacing_an_explicit_status():
     assert derive_person_status("enrolled", False, withdrawn_on="2025-02-18") == "enrolled"
     assert derive_person_status(None, False) == "active"
     assert standardize_attendance("Sick Leave(Excused)") == "excused"
+    assert standardize_attendance("Sick Leave") == "excused"
+    assert standardize_attendance("Casual Leave (Excused)") == "excused"
+    assert standardize_attendance("AM Absent") == "absent"
+    assert standardize_attendance("Fieldtrip") == "field_trip"
     assert standardize_attendance("Left-early") == "unknown"
     assert category_name({"status": 1}) is None
     assert category_name("In class") == "In class"
@@ -84,3 +94,75 @@ def test_behavior_notes_keep_reporter_text_and_visibility():
     assert drafts[0].author_id == "11"
     assert drafts[0].visible_to_parents is True
     assert drafts[0].incident_time is not None
+
+
+def test_blank_attendance_is_skipped_and_calendar_days_are_only_the_listed_dates():
+    homeroom = parse_homeroom_attendance(
+        {
+            "students": [
+                {"id": 1, "attendance": {"status": "", "note": "blank"}},
+                {"id": 2, "attendance": {"status": "Casual Leave (Excused)", "category": {"status": 3}}},
+            ]
+        },
+        year_group_mb_id="501",
+        business_date=date(2026, 12, 2),
+    )
+    assert [row.student_mb_id for row in homeroom] == ["2"]
+    assert homeroom[0].standard_status == "excused"
+    assert homeroom[0].category is None
+    periods = parse_class_attendance(
+        {"students": [{"id": 1, "attendance": {"1": {"status": ""}, "2": {"status": "Fieldtrip", "category": {"status": 12}}}}]},
+        class_mb_id="801",
+        business_date=date(2026, 12, 2),
+    )
+    assert [(row.period, row.standard_status) for row in periods] == [("2", "field_trip")]
+    parsed = parse_school_calendar(
+        {
+            "start_date": "2026-08-15",
+            "end_date": "2026-08-21",
+            "calendar_type": "rotation",
+            "rotation_cycle": "5",
+            "ignore_holidays": 0,
+            "days_off": ["2026-08-15"],
+            "dates": [
+                {"date": "2026-08-17", "rotation_day": 1},
+                {"date": "2026-08-18", "rotation_day": 2},
+            ],
+        }
+    )
+    assert [day["date"] for day in parsed["days"]] == [date(2026, 8, 17), date(2026, 8, 18)]
+    assert parsed["rotation_cycle"] == 5
+    assert parsed["ignore_holidays"] is False
+    assert date(2026, 8, 15) not in {day["date"] for day in parsed["days"]}
+
+
+def test_nested_pages_report_a_record_count_and_private_fields_can_be_removed():
+    def resolver(path, params):
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    client = ManageBacClient(__import__("hub.config", fromlist=["get_settings"]).get_settings(), resolver=resolver)
+    years = client.get_page("school/academic-years")
+    assert years.record_count == 1
+    subjects = client.get_page("school/subjects")
+    assert subjects.record_count == 2
+    members = client.get_page("classes/801/students")
+    assert members.record_count == 2
+    advisors = client.get_page("year-groups/501/advisors")
+    assert advisors.record_count == 3
+    attendance = {
+        "students": [
+            {"id": 1, "attendance": {"1": {"status": "Present"}, "2": {"status": ""}}},
+            {"id": 2, "attendance": {"status": "Present"}},
+        ]
+    }
+    assert count_payload_records(attendance) == 2
+    homeroom = {"students": [{"id": 1, "attendance": {"status": ""}}, {"id": 2, "attendance": {"status": "Late"}}]}
+    assert count_payload_records(homeroom) == 1
+    payload = {"students": [{"id": 1, "first_name": "Ada", "national_id": "NID", "languages": ["en"]}]}
+    cleaned, body = redact_stored_payload("/v2p3/students", payload, json.dumps(payload))
+    assert "national_id" not in body
+    assert cleaned["students"][0]["first_name"] == "Ada"
+    notes = {"behavior_notes": [{"id": 1, "notes": "Kept", "preferred_name": "Secret"}]}
+    _cleaned, note_body = redact_stored_payload("/v2p3/behavior/notes", notes, json.dumps(notes))
+    assert "preferred_name" not in note_body
+    assert "Kept" in note_body

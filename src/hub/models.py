@@ -48,7 +48,10 @@ def _uuid() -> Mapped[object]:
 
 class ApiResponse(Base):
     __tablename__ = "api_responses"
-    __table_args__ = {"schema": "hub_raw"}
+    __table_args__ = (
+        Index("ix_api_responses_endpoint_sha", "school_id", "endpoint", "sha256"),
+        {"schema": "hub_raw"},
+    )
 
     id: Mapped[object] = _uuid()
     school_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -228,10 +231,64 @@ class YearGroup(Base):
     program_code: Mapped[str | None] = mapped_column(String(64))
     grade: Mapped[str | None] = mapped_column(String(64))
     archived: Mapped[bool | None] = mapped_column(Boolean)
+    # None means the year-group payload did not include student_ids. [] means it included an empty list.
+    student_ids: Mapped[list | None] = mapped_column(JSON)
     source_updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     ingested_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     normalized_updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    sync_job_id: Mapped[object] = mapped_column(Uuid(as_uuid=True), nullable=False)
+
+
+class SchoolCalendar(Base):
+    """One ManageBac calendar for a program's academic year.
+
+    A date listed in school_calendar_days is a school day. A date inside
+    start_date..end_date with no day row is not. Term starts_on is not consulted.
+    """
+
+    __tablename__ = "school_calendars"
+    __table_args__ = (
+        UniqueConstraint("school_id", "program_code", "academic_year_mb_id", name="uq_school_calendar"),
+        {"schema": "hub_core"},
+    )
+
+    id: Mapped[object] = _uuid()
+    school_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    program_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    academic_year_mb_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    start_date: Mapped[date | None] = mapped_column(Date)
+    end_date: Mapped[date | None] = mapped_column(Date)
+    calendar_type: Mapped[str | None] = mapped_column(String(64))
+    rotation_cycle: Mapped[int | None] = mapped_column(Integer)
+    ignore_holidays: Mapped[bool | None] = mapped_column(Boolean)
+    days_off: Mapped[list | None] = mapped_column(JSON)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    normalized_updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    sync_job_id: Mapped[object] = mapped_column(Uuid(as_uuid=True), nullable=False)
+
+
+class SchoolCalendarDay(Base):
+    __tablename__ = "school_calendar_days"
+    __table_args__ = (
+        UniqueConstraint(
+            "school_id",
+            "program_code",
+            "academic_year_mb_id",
+            "calendar_date",
+            name="uq_school_calendar_day",
+        ),
+        Index("ix_school_calendar_days_lookup", "school_id", "program_code", "calendar_date"),
+        {"schema": "hub_core"},
+    )
+
+    id: Mapped[object] = _uuid()
+    school_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    program_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    academic_year_mb_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    calendar_date: Mapped[date] = mapped_column(Date, nullable=False)
+    rotation_day: Mapped[str | None] = mapped_column(String(32))
     sync_job_id: Mapped[object] = mapped_column(Uuid(as_uuid=True), nullable=False)
 
 
