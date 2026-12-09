@@ -204,8 +204,23 @@ def _school_calendars(session: Session, client: ManageBacClient, job, worker_id:
     for year in years:
         path = f"school/programs/{year.program_code}/academic-years/{year.mb_id}/calendar"
         try:
-            page = client.get_page(path)
+            page = client.get_page(path, accept_unconfigured_attendance=True)
+        except AttendanceNotConfigured as exc:
+            # Some old years answer the calendar URL with this 400. Later years must still be fetched.
+            counts.errors += 1
+            add_quality(
+                session,
+                school_id=job.school_id,
+                job_id=job.id,
+                dataset="school_calendars",
+                code="calendar_unavailable",
+                message=str(exc),
+                mb_id=year.mb_id,
+            )
+            _beat(session, job, worker_id)
+            continue
         except ContractError as exc:
+            # Unknown program codes 404 with "Couldn't find Program for code ...". Skip that year.
             if not str(exc).startswith("ManageBac returned 404"):
                 raise
             counts.errors += 1

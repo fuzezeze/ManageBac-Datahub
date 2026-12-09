@@ -60,7 +60,7 @@ def resolve_fixture(path: str, params: dict) -> dict:
         program = path.split("/programs/", 1)[1].split("/", 1)[0]
         year_id = path.split("/academic-years/", 1)[1].split("/", 1)[0]
         if program == "diploma" and year_id == "100":
-            return diploma_calendar()
+            return {"calendar": diploma_calendar()}
         raise KeyError(path)
     if path.endswith("/school/academic-years"):
         return {

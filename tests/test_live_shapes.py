@@ -134,6 +134,22 @@ def test_blank_attendance_is_skipped_and_calendar_days_are_only_the_listed_dates
     assert parsed["rotation_cycle"] == 5
     assert parsed["ignore_holidays"] is False
     assert date(2026, 8, 15) not in {day["date"] for day in parsed["days"]}
+    live = parse_school_calendar(
+        {
+            "calendar": {
+                "start_date": "2024-08-01",
+                "end_date": "2025-06-30",
+                "calendar_type": "regular",
+                "dates": [{"date": "2024-08-14"}, {"date": "2024-08-15", "rotation_day": 2}],
+            }
+        }
+    )
+    assert [(day["date"], day["rotation_day"]) for day in live["days"]] == [
+        (date(2024, 8, 14), None),
+        (date(2024, 8, 15), "2"),
+    ]
+    assert live["start_date"] == date(2024, 8, 1)
+    assert count_payload_records({"calendar": {"dates": [{"date": "2024-08-14"}]}}) == 1
 
 
 def test_nested_pages_report_a_record_count_and_private_fields_can_be_removed():

@@ -487,10 +487,15 @@ def _homeroom_info(student: dict) -> dict:
 
 
 def parse_school_calendar(payload: dict) -> dict:
-    """School days are the dates listed in dates[]. Nothing else is added."""
-    if not isinstance(payload, dict) or "dates" not in payload:
+    """School days are the dates listed on the calendar. Nothing else is added.
+
+    Live responses put the calendar under a top-level calendar object. A day may
+    be only {"date": "..."}; rotation_day is optional.
+    """
+    body = _calendar_body(payload)
+    if "dates" not in body:
         raise ShapeError("calendar response missing dates")
-    raw_dates = payload.get("dates")
+    raw_dates = body.get("dates")
     if not isinstance(raw_dates, list):
         raise ShapeError("calendar dates must be a list")
     days: dict[date, str | None] = {}
@@ -501,19 +506,28 @@ def parse_school_calendar(payload: dict) -> dict:
         if parsed is None:
             raise ShapeError("calendar date is not a date")
         rotation = item.get("rotation_day")
-        days[parsed] = None if rotation is None else str(rotation)
-    days_off = payload.get("days_off")
+        days[parsed] = None if rotation in (None, "") else str(rotation)
+    days_off = body.get("days_off")
     if days_off is not None and not isinstance(days_off, list):
         raise ShapeError("days_off must be a list")
     return {
-        "start_date": parse_date(payload.get("start_date")),
-        "end_date": parse_date(payload.get("end_date")),
-        "calendar_type": payload.get("calendar_type") if isinstance(payload.get("calendar_type"), str) else None,
-        "rotation_cycle": _optional_int(payload.get("rotation_cycle")),
-        "ignore_holidays": _optional_bool(payload.get("ignore_holidays")),
+        "start_date": parse_date(body.get("start_date")),
+        "end_date": parse_date(body.get("end_date")),
+        "calendar_type": body.get("calendar_type") if isinstance(body.get("calendar_type"), str) else None,
+        "rotation_cycle": _optional_int(body.get("rotation_cycle")),
+        "ignore_holidays": _optional_bool(body.get("ignore_holidays")),
         "days_off": days_off,
         "days": [{"date": day, "rotation_day": rotation} for day, rotation in sorted(days.items())],
     }
+
+
+def _calendar_body(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ShapeError("calendar response missing dates")
+    nested = payload.get("calendar")
+    if isinstance(nested, dict):
+        return nested
+    return payload
 
 
 def _optional_int(value: Any) -> int | None:

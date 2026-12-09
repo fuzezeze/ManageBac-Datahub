@@ -998,6 +998,111 @@ def test_school_calendar_defines_attendance_days(synced):
             session.close()
 
 
+def test_live_calendar_shape_and_unknown_program_404(synced):
+    def resolver(path, params):
+        if "/academic-years/27326/calendar" in path:
+            return 400, json.dumps({"error": "Attendance is not configured"})
+        if "/programs/myp/" in path and path.endswith("/calendar"):
+            return 404, json.dumps({"error": "Couldn't find Program for code myp"})
+        if "/programs/ps/" in path and path.endswith("/calendar"):
+            return 200, json.dumps(
+                {
+                    "calendar": {
+                        "start_date": "2024-08-01",
+                        "end_date": "2025-06-30",
+                        "calendar_type": "regular",
+                        "dates": [{"date": "2024-08-14"}],
+                    }
+                }
+            )
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _release_jobs()
+    now = datetime.now(timezone.utc)
+    session = session_for("sync")
+    try:
+        anchor = session.scalars(select(SyncJob.id)).first()
+        for mb_id, program in (("92448", "ps"), ("229", "myp"), ("27326", "diploma")):
+            session.add(
+                AcademicYear(
+                    school_id=get_settings().school_id,
+                    program_code=program,
+                    mb_id=mb_id,
+                    name=program,
+                    starts_on=date(2024, 8, 1),
+                    ends_on=date(2025, 6, 30),
+                    active=False,
+                    ingested_at=now,
+                    last_seen_at=now,
+                    normalized_updated_at=now,
+                    sync_job_id=anchor,
+                )
+            )
+        job = enqueue_job(
+            session,
+            dataset="school_calendars",
+            trigger="manual",
+            idempotency_key="calendar-live-shape",
+            scope={"mode": "full"},
+        )
+        session.commit()
+        job_id = job.id
+    finally:
+        session.close()
+    try:
+        client = _run_with(job_id, resolver, "calendar-live-shape")
+        calendar_calls = [path for path, _params in client.calls if path.endswith("/calendar")]
+        assert any("/academic-years/27326/" in path for path in calendar_calls)
+        assert any("/academic-years/92448/" in path for path in calendar_calls)
+        assert any("/programs/diploma/academic-years/100/" in path for path in calendar_calls)
+        session = session_for("sync")
+        try:
+            assert session.get(SyncJob, job_id).status == "succeeded"
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SchoolCalendar)
+                    .where(SchoolCalendar.academic_year_mb_id == "27326")
+                )
+                == 0
+            )
+            unavailable = session.scalars(
+                select(QualityIssue).where(QualityIssue.job_id == job_id, QualityIssue.code == "calendar_unavailable")
+            ).one()
+            assert unavailable.mb_id == "27326"
+            day = session.scalars(
+                select(SchoolCalendarDay).where(
+                    SchoolCalendarDay.program_code == "ps",
+                    SchoolCalendarDay.academic_year_mb_id == "92448",
+                    SchoolCalendarDay.calendar_date == date(2024, 8, 14),
+                )
+            ).one()
+            assert day.rotation_day is None
+            assert (
+                session.scalar(
+                    select(func.count()).select_from(SchoolCalendar).where(SchoolCalendar.program_code == "myp")
+                )
+                == 0
+            )
+            issue = session.scalars(
+                select(QualityIssue).where(QualityIssue.job_id == job_id, QualityIssue.code == "calendar_missing")
+            ).one()
+            assert issue.mb_id == "229"
+        finally:
+            session.close()
+    finally:
+        session = session_for("sync")
+        try:
+            session.execute(text("DELETE FROM hub_core.school_calendar_days WHERE program_code = 'ps'"))
+            session.execute(text("DELETE FROM hub_core.school_calendars WHERE program_code = 'ps'"))
+            session.execute(text("DELETE FROM hub_core.school_calendar_days WHERE academic_year_mb_id = '27326'"))
+            session.execute(text("DELETE FROM hub_core.school_calendars WHERE academic_year_mb_id = '27326'"))
+            session.execute(text("DELETE FROM hub_core.academic_years WHERE mb_id IN ('92448', '229', '27326')"))
+            session.commit()
+        finally:
+            session.close()
+
+
 def test_empty_attendance_is_not_stored_and_known_statuses_map(synced):
     def resolver(path, params):
         if "/homeroom/attendance/date/" in path:
