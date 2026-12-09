@@ -380,6 +380,41 @@ def test_class_attendance_skips_unconfigured_classes_and_commits_the_rest(synced
         session.close()
 
 
+def test_class_attendance_skips_a_missing_class_and_continues(synced):
+    def resolver(path, params):
+        if "/classes/" in path and "/attendance/date/" in path:
+            if _class_id(path) == "801":
+                return 404, json.dumps({"error": "Couldn't find IbClass with 'id'=\"801\""})
+            return 200, _present_body()
+        return 200, json.dumps(resolve_fixture(path, params))
+
+    _clear_class_filters()
+    job_id = _enqueue_dates("attendance_class", "2026-12-02", "2026-12-03", "attendance-skip-missing-class")
+    client = _run_with(job_id, resolver, "skip-missing-class")
+    session = session_for("sync")
+    try:
+        paths = _class_date_calls(client.calls)
+        assert [_class_id(path) for path in paths].count("801") == 1
+        assert [_class_id(path) for path in paths].count("802") == 2
+        job = session.get(SyncJob, job_id)
+        assert job.status == "succeeded"
+        assert job.counts["skipped_classes"] == ["801"]
+        rows = session.scalars(
+            select(AttendanceRecord).where(
+                AttendanceRecord.sync_job_id == job_id,
+                AttendanceRecord.attendance_type == "class",
+            )
+        ).all()
+        assert {row.class_mb_id for row in rows} == {"802"}
+        assert {row.business_date for row in rows} == {date(2026, 12, 2), date(2026, 12, 3)}
+        raw = session.scalars(select(ApiResponse).where(ApiResponse.job_id == job_id)).all()
+        assert all("/classes/801/" not in row.endpoint for row in raw)
+        _clear_class_filters(session)
+        session.commit()
+    finally:
+        session.close()
+
+
 def test_class_attendance_other_400_fails_without_requesting_the_next_class(synced):
     def resolver(path, params):
         if "/classes/" in path and "/attendance/date/" in path:
