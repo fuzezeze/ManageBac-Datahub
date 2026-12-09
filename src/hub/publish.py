@@ -17,6 +17,8 @@ from hub.models import (
     DatasetSyncState,
     QualityIssue,
     RelationshipObservation,
+    SchoolCalendar,
+    SchoolCalendarDay,
     Student,
     StudentClass,
     StudentYearGroup,
@@ -31,12 +33,14 @@ from hub.models import (
 from hub.normalize import (
     AttendanceDraft,
     BehaviorNoteDraft,
+    ShapeError,
     derive_person_status,
     parse_date,
     parse_timestamp,
     present_bool,
     present_int,
     present_string,
+    redact_stored_payload,
 )
 from hub.timeutil import utcnow
 
@@ -46,6 +50,24 @@ class LeaseLost(Exception):
 
 
 def save_raw(session: Session, *, school_id: str, job_id: UUID, page: Page) -> None:
+    """Store one raw page. The same endpoint and body are not inserted again.
+
+    Student profiles and behavior notes drop identity fields the core tables
+    do not use. A page with nothing to drop keeps its original bytes.
+    """
+    _payload, body = redact_stored_payload(page.endpoint, page.payload, page.body_text)
+    digest = body_sha256(body)
+    existing = session.scalar(
+        select(ApiResponse.id)
+        .where(
+            ApiResponse.school_id == school_id,
+            ApiResponse.endpoint == page.endpoint,
+            ApiResponse.sha256 == digest,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
     session.add(
         ApiResponse(
             school_id=school_id,
@@ -54,8 +76,8 @@ def save_raw(session: Session, *, school_id: str, job_id: UUID, page: Page) -> N
             params=page.params,
             http_status=page.status,
             fetched_at=utcnow(),
-            body=page.body_text,
-            sha256=body_sha256(page.body_text),
+            body=body,
+            sha256=digest,
             record_count=page.record_count,
         )
     )
@@ -369,17 +391,105 @@ def upsert_year_group(session: Session, payload: dict, *, school_id: str, job_id
             sync_job_id=job_id,
         )
         session.add(row)
-    before = (row.name, row.program, row.program_code, row.grade, row.archived)
+    before = (row.name, row.program, row.program_code, row.grade, row.archived, _id_tuple(row.student_ids))
     row.name = present_string(payload, "name", row.name)
     row.program = present_string(payload, "program", row.program)
     row.program_code = present_string(payload, "program_code", row.program_code)
     row.grade = present_string(payload, "grade", row.grade)
     row.archived = present_bool(payload, "archived", row.archived)
+    if "student_ids" in payload:
+        raw_ids = payload.get("student_ids") or []
+        if not isinstance(raw_ids, list):
+            raise ShapeError("student_ids must be a list")
+        row.student_ids = [str(item) for item in raw_ids]
     if "updated_at" in payload:
         row.source_updated_at = parse_timestamp(payload.get("updated_at"))
     if created:
         return "created"
-    return _touch_seen(row, now, job_id, before != (row.name, row.program, row.program_code, row.grade, row.archived))
+    after = (row.name, row.program, row.program_code, row.grade, row.archived, _id_tuple(row.student_ids))
+    return _touch_seen(row, now, job_id, before != after)
+
+
+def _id_tuple(values) -> tuple[str, ...] | None:
+    if values is None:
+        return None
+    return tuple(str(item) for item in values)
+
+
+def upsert_school_calendar(
+    session: Session,
+    parsed: dict,
+    *,
+    school_id: str,
+    program_code: str,
+    academic_year_mb_id: str,
+    job_id: UUID,
+    now: datetime,
+) -> str:
+    row = session.scalars(
+        select(SchoolCalendar).where(
+            SchoolCalendar.school_id == school_id,
+            SchoolCalendar.program_code == program_code,
+            SchoolCalendar.academic_year_mb_id == academic_year_mb_id,
+        )
+    ).one_or_none()
+    created = row is None
+    if row is None:
+        row = SchoolCalendar(
+            school_id=school_id,
+            program_code=program_code,
+            academic_year_mb_id=academic_year_mb_id,
+            ingested_at=now,
+            last_seen_at=now,
+            normalized_updated_at=now,
+            sync_job_id=job_id,
+        )
+        session.add(row)
+    before = (row.start_date, row.end_date, row.calendar_type, row.rotation_cycle, row.ignore_holidays, row.days_off)
+    row.start_date = parsed["start_date"]
+    row.end_date = parsed["end_date"]
+    row.calendar_type = parsed["calendar_type"]
+    row.rotation_cycle = parsed["rotation_cycle"]
+    row.ignore_holidays = parsed["ignore_holidays"]
+    row.days_off = parsed["days_off"]
+    header_changed = before != (row.start_date, row.end_date, row.calendar_type, row.rotation_cycle, row.ignore_holidays, row.days_off)
+    existing = session.scalars(
+        select(SchoolCalendarDay).where(
+            SchoolCalendarDay.school_id == school_id,
+            SchoolCalendarDay.program_code == program_code,
+            SchoolCalendarDay.academic_year_mb_id == academic_year_mb_id,
+        )
+    ).all()
+    by_date = {day.calendar_date: day for day in existing}
+    seen: set[date] = set()
+    days_changed = False
+    for item in parsed["days"]:
+        seen.add(item["date"])
+        current = by_date.get(item["date"])
+        if current is None:
+            session.add(
+                SchoolCalendarDay(
+                    school_id=school_id,
+                    program_code=program_code,
+                    academic_year_mb_id=academic_year_mb_id,
+                    calendar_date=item["date"],
+                    rotation_day=item["rotation_day"],
+                    sync_job_id=job_id,
+                )
+            )
+            days_changed = True
+            continue
+        if current.rotation_day != item["rotation_day"]:
+            current.rotation_day = item["rotation_day"]
+            current.sync_job_id = job_id
+            days_changed = True
+    for day, current in by_date.items():
+        if day not in seen:
+            session.delete(current)
+            days_changed = True
+    if created:
+        return "created"
+    return _touch_seen(row, now, job_id, header_changed or days_changed)
 
 
 def upsert_class(session: Session, payload: dict, *, school_id: str, job_id: UUID, now: datetime, teacher_refs) -> str:
@@ -491,26 +601,28 @@ def upsert_student_year_group(session: Session, *, school_id: str, student_mb_id
             sync_job_id=job_id,
         )
         session.add(row)
-    changed = created or row.member_status != member_status
+    before_status = row.member_status
     row.member_status = member_status
     row.last_seen_at = now
     row.sync_job_id = job_id
+    changed = (not created) and before_status != row.member_status
     if changed:
         row.normalized_updated_at = now
-    observe(
-        session,
-        school_id=school_id,
-        relation_type="student_year_group",
-        student_mb_id=student_mb_id,
-        teacher_mb_id=None,
-        class_mb_id=None,
-        year_group_mb_id=year_group_mb_id,
-        role=None,
-        member_status=member_status,
-        digest=content_hash(member_status),
-        now=now,
-        job_id=job_id,
-    )
+        # The first sync only copies the membership table. An observation is useful once status changes.
+        observe(
+            session,
+            school_id=school_id,
+            relation_type="student_year_group",
+            student_mb_id=student_mb_id,
+            teacher_mb_id=None,
+            class_mb_id=None,
+            year_group_mb_id=year_group_mb_id,
+            role=None,
+            member_status=row.member_status,
+            digest=content_hash(row.member_status),
+            now=now,
+            job_id=job_id,
+        )
     if created:
         return "created"
     return "updated" if changed else "unchanged"
@@ -537,28 +649,29 @@ def upsert_student_class(session: Session, *, school_id: str, student_mb_id: str
             sync_job_id=job_id,
         )
         session.add(row)
-    changed = created or row.member_status != member_status or row.level != level
+    before = (row.member_status, row.level)
     row.member_status = member_status
     if level is not None or created:
         row.level = level if level is not None else row.level
     row.last_seen_at = now
     row.sync_job_id = job_id
+    changed = (not created) and before != (row.member_status, row.level)
     if changed:
         row.normalized_updated_at = now
-    observe(
-        session,
-        school_id=school_id,
-        relation_type="student_class",
-        student_mb_id=student_mb_id,
-        teacher_mb_id=None,
-        class_mb_id=class_mb_id,
-        year_group_mb_id=None,
-        role=row.level,
-        member_status=member_status,
-        digest=content_hash(member_status, row.level),
-        now=now,
-        job_id=job_id,
-    )
+        observe(
+            session,
+            school_id=school_id,
+            relation_type="student_class",
+            student_mb_id=student_mb_id,
+            teacher_mb_id=None,
+            class_mb_id=class_mb_id,
+            year_group_mb_id=None,
+            role=row.level,
+            member_status=row.member_status,
+            digest=content_hash(row.member_status, row.level),
+            now=now,
+            job_id=job_id,
+        )
     if created:
         return "created"
     return "updated" if changed else "unchanged"
@@ -586,29 +699,30 @@ def upsert_teacher_class(session: Session, *, school_id: str, teacher_mb_id: str
             sync_job_id=job_id,
         )
         session.add(row)
-    changed = created or row.member_status != member_status or row.show_on_reports != show_on_reports
+    before = (row.member_status, row.show_on_reports, row.role)
     row.member_status = member_status
     row.role = "class_teacher"
     if show_on_reports is not None or created:
         row.show_on_reports = show_on_reports if show_on_reports is not None else row.show_on_reports
     row.last_seen_at = now
     row.sync_job_id = job_id
+    changed = (not created) and before != (row.member_status, row.show_on_reports, row.role)
     if changed:
         row.normalized_updated_at = now
-    observe(
-        session,
-        school_id=school_id,
-        relation_type="teacher_class",
-        student_mb_id=None,
-        teacher_mb_id=teacher_mb_id,
-        class_mb_id=class_mb_id,
-        year_group_mb_id=None,
-        role="class_teacher",
-        member_status=member_status,
-        digest=content_hash(member_status, row.show_on_reports, "class_teacher"),
-        now=now,
-        job_id=job_id,
-    )
+        observe(
+            session,
+            school_id=school_id,
+            relation_type="teacher_class",
+            student_mb_id=None,
+            teacher_mb_id=teacher_mb_id,
+            class_mb_id=class_mb_id,
+            year_group_mb_id=None,
+            role="class_teacher",
+            member_status=row.member_status,
+            digest=content_hash(row.member_status, row.show_on_reports, row.role),
+            now=now,
+            job_id=job_id,
+        )
     if created:
         return "created"
     return "updated" if changed else "unchanged"

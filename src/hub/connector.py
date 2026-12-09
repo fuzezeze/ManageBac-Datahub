@@ -218,7 +218,6 @@ class ManageBacClient:
             raise ContractError("ManageBac response was not JSON") from exc
         if not isinstance(payload, dict):
             raise ContractError("ManageBac response JSON must be an object")
-        record_count = 0
         if collection_key is not None:
             if collection_key not in payload:
                 raise ContractError(f"response missing {collection_key}")
@@ -226,9 +225,11 @@ class ManageBacClient:
             if isinstance(collection, list):
                 record_count = len(collection)
             elif isinstance(collection, dict):
-                record_count = len(collection)
+                record_count = _count_grouped(collection)
             else:
                 raise ContractError(f"{collection_key} has an unexpected shape")
+        else:
+            record_count = count_payload_records(payload)
         return Page(path, redact_params(params), status, body, payload, record_count)
 
     def paginate(self, path: str, params: dict | None, collection_key: str) -> Iterator[Page]:
@@ -279,6 +280,78 @@ def _retry_after_values(value: str | None) -> float:
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         return max((when - datetime.now(timezone.utc)).total_seconds(), 1.0)
+
+
+def count_payload_records(payload: dict) -> int:
+    """Count records nested under a page that is not itself a list.
+
+    Attendance marks, membership ids, calendars, academic years, subjects, and
+    advisors all live inside an object. A top-level list length cannot see them.
+    """
+    if not isinstance(payload, dict):
+        return 0
+    dates = payload.get("dates")
+    if isinstance(dates, list):
+        return len(dates)
+    student_ids = payload.get("student_ids")
+    if isinstance(student_ids, list):
+        return len(student_ids)
+    advisors = payload.get("advisors")
+    if isinstance(advisors, list):
+        return len(advisors)
+    if isinstance(advisors, dict):
+        return _count_grouped(advisors)
+    students = payload.get("students")
+    if isinstance(students, list):
+        if any(isinstance(item, dict) and isinstance(item.get("attendance"), dict) for item in students):
+            return _count_attendance_marks(students)
+        return len(students)
+    academic_years = payload.get("academic_years")
+    if isinstance(academic_years, dict):
+        return _count_grouped(academic_years)
+    subjects = payload.get("subjects")
+    if isinstance(subjects, list):
+        return len(subjects)
+    if isinstance(subjects, dict):
+        return _count_grouped(subjects)
+    return 0
+
+
+def _count_grouped(grouped: dict) -> int:
+    total = 0
+    for value in grouped.values():
+        if isinstance(value, list):
+            total += len(value)
+        elif isinstance(value, dict):
+            found = False
+            for inner in value.values():
+                if isinstance(inner, list):
+                    total += len(inner)
+                    found = True
+            if not found:
+                total += 1
+    return total
+
+
+def _count_attendance_marks(students: list) -> int:
+    marks = 0
+    for item in students:
+        if not isinstance(item, dict):
+            continue
+        attendance = item.get("attendance")
+        if not isinstance(attendance, dict):
+            continue
+        if any(key in attendance for key in ("status", "note", "category")):
+            status = attendance.get("status")
+            if isinstance(status, str) and status.strip():
+                marks += 1
+            continue
+        for info in attendance.values():
+            if isinstance(info, dict):
+                status = info.get("status")
+                if isinstance(status, str) and status.strip():
+                    marks += 1
+    return marks
 
 
 def body_sha256(body: str) -> str:

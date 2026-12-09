@@ -1,6 +1,6 @@
 """Recorded-shape responses for local development. These are not a school extract."""
 
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 
 from hub.timeutil import utcnow
@@ -24,10 +24,44 @@ def _meta(count: int, page: int = 1) -> dict:
     }
 
 
+def diploma_calendar() -> dict:
+    """Weekdays in the fixture year. Term start (a Saturday) and Christmas are absent."""
+    start = date(2026, 8, 15)
+    end = date(2027, 6, 20)
+    holiday = date(2026, 12, 25)
+    today = demo_attendance_date()
+    dates = []
+    cycle = 0
+    cursor = start
+    while cursor <= end:
+        if cursor.weekday() < 5 and cursor != holiday:
+            cycle += 1
+            dates.append({"date": cursor.isoformat(), "rotation_day": ((cycle - 1) % 5) + 1})
+        cursor += timedelta(days=1)
+    if not any(item["date"] == today.isoformat() for item in dates):
+        dates.append({"date": today.isoformat(), "rotation_day": 1})
+        dates.sort(key=lambda item: item["date"])
+    return {
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "calendar_type": "rotation",
+        "rotation_cycle": 5,
+        "ignore_holidays": False,
+        "days_off": [holiday.isoformat()],
+        "dates": dates,
+    }
+
+
 def resolve_fixture(path: str, params: dict) -> dict:
     page = int(params.get("page") or 1)
     if path.endswith("/auth/permissions"):
         return {"permissions": ["students", "teachers", "classes", "year_groups", "attendance", "behavior"]}
+    if "/school/programs/" in path and path.endswith("/calendar"):
+        program = path.split("/programs/", 1)[1].split("/", 1)[0]
+        year_id = path.split("/academic-years/", 1)[1].split("/", 1)[0]
+        if program == "diploma" and year_id == "100":
+            return diploma_calendar()
+        raise KeyError(path)
     if path.endswith("/school/academic-years"):
         return {
             "academic_years": {

@@ -141,6 +141,17 @@ def _execute_claimed(session: Session, job_id, worker_id: str, client: ManageBac
     except LeaseLost:
         session.rollback()
         logger.warning("worker %s lost the lease for job %s", worker_id, job_id)
+        attempt = session.scalars(
+            select(SyncAttempt)
+            .where(SyncAttempt.job_id == job_id, SyncAttempt.finished_at.is_(None))
+            .order_by(SyncAttempt.started_at.desc())
+        ).first()
+        if attempt is not None:
+            attempt.finished_at = utcnow()
+            attempt.status = "lease_lost"
+            attempt.error_code = "lease_expired"
+            attempt.error_summary = "The worker lease expired before this attempt finished."
+            session.commit()
         return
     except _DependencyWait as exc:
         session.rollback()

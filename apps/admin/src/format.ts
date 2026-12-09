@@ -3,6 +3,7 @@ export type PillTone = "ok" | "stale" | "failed" | "blocked" | "never" | "partia
 const LABELS: Record<string, string> = {
   connection_check: "Connection check",
   academic_years: "Academic years",
+  school_calendars: "School calendars",
   subjects: "Subjects",
   teachers: "Teachers",
   students: "Students",
