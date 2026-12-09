@@ -206,6 +206,7 @@ def _school_calendars(session: Session, client: ManageBacClient, job, worker_id:
         try:
             page = client.get_page(path)
         except ContractError as exc:
+            # Unknown program codes 404 with "Couldn't find Program for code ...". Skip that year.
             if not str(exc).startswith("ManageBac returned 404"):
                 raise
             counts.errors += 1

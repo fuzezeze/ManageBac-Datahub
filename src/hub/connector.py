@@ -290,6 +290,9 @@ def count_payload_records(payload: dict) -> int:
     """
     if not isinstance(payload, dict):
         return 0
+    calendar = payload.get("calendar")
+    if isinstance(calendar, dict) and isinstance(calendar.get("dates"), list):
+        return len(calendar["dates"])
     dates = payload.get("dates")
     if isinstance(dates, list):
         return len(dates)
