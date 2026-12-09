@@ -703,18 +703,22 @@ def _school_day_index(session, school_id: str) -> tuple[set[str], dict[str, set[
     return programs, days
 
 
-def _class_filters(session, school_id: str) -> tuple[set[str], set[str]]:
+def _class_filters(session, school_id: str) -> tuple[set[str], set[str], set[str]]:
     cursor = load_checkpoint(session, school_id=school_id, dataset="attendance_class", scope_key=_CLASS_FILTERS)
-    return set(cursor.get("unconfigured") or []), set(cursor.get("no_marks") or [])
+    return set(cursor.get("unconfigured") or []), set(cursor.get("no_marks") or []), set(cursor.get("missing") or [])
 
 
-def _save_class_filters(session, school_id: str, unconfigured: set[str], no_marks: set[str]) -> None:
+def _save_class_filters(session, school_id: str, unconfigured: set[str], no_marks: set[str], missing: set[str]) -> None:
     save_checkpoint(
         session,
         school_id=school_id,
         dataset="attendance_class",
         scope_key=_CLASS_FILTERS,
-        cursor={"unconfigured": sorted(unconfigured), "no_marks": sorted(no_marks)},
+        cursor={
+            "unconfigured": sorted(unconfigured),
+            "no_marks": sorted(no_marks),
+            "missing": sorted(missing),
+        },
     )
 
 
@@ -748,8 +752,9 @@ def _attendance_by_owner(
     programs, school_days = _school_day_index(session, job.school_id)
     unconfigured: set[str] = set()
     no_marks: set[str] = set()
+    missing: set[str] = set()
     if accept_unconfigured:
-        unconfigured, no_marks = _class_filters(session, job.school_id)
+        unconfigured, no_marks, missing = _class_filters(session, job.school_id)
     hourly = _hourly_attendance(job)
     counts = Counts()
     requested: set[str] = set()
@@ -776,7 +781,7 @@ def _attendance_by_owner(
                 continue
             if day not in school_days.get(program, set()):
                 continue
-            if accept_unconfigured and owner.mb_id in unconfigured:
+            if accept_unconfigured and (owner.mb_id in unconfigured or owner.mb_id in missing):
                 _remember(counts.skipped_classes, owner.mb_id)
                 continue
             if accept_unconfigured and hourly and owner.mb_id in no_marks:
@@ -787,8 +792,17 @@ def _attendance_by_owner(
             except AttendanceNotConfigured:
                 unconfigured.add(owner.mb_id)
                 _remember(counts.skipped_classes, owner.mb_id)
-                _save_class_filters(session, job.school_id, unconfigured, no_marks)
+                _save_class_filters(session, job.school_id, unconfigured, no_marks, missing)
                 logger.info("class %s attendance is not configured; skipping", owner.mb_id)
+                _beat(session, job, worker_id)
+                continue
+            except ContractError as exc:
+                if not (accept_unconfigured and str(exc).startswith("ManageBac returned 404")):
+                    raise
+                missing.add(owner.mb_id)
+                _remember(counts.skipped_classes, owner.mb_id)
+                _save_class_filters(session, job.school_id, unconfigured, no_marks, missing)
+                logger.info("class %s was not found for attendance; skipping", owner.mb_id)
                 _beat(session, job, worker_id)
                 continue
             requested.add(owner.mb_id)
@@ -815,7 +829,7 @@ def _attendance_by_owner(
         session.commit()
     if accept_unconfigured and not hourly and not resumed:
         for owner in owners:
-            if owner.mb_id in unconfigured or owner.mb_id not in requested:
+            if owner.mb_id in unconfigured or owner.mb_id in missing or owner.mb_id not in requested:
                 continue
             span = sum(1 for day in days if day in school_days.get(owner.program_code or "", set()))
             if span < _NO_MARKS_MIN_DAYS:
@@ -824,7 +838,7 @@ def _attendance_by_owner(
                 no_marks.discard(owner.mb_id)
             else:
                 no_marks.add(owner.mb_id)
-        _save_class_filters(session, job.school_id, unconfigured, no_marks)
+        _save_class_filters(session, job.school_id, unconfigured, no_marks, missing)
     _finish(session, job, counts, succeeded=True, coverage_from=days[0], coverage_to=days[-1])
     session.commit()
     return counts
